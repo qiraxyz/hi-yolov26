@@ -1,0 +1,12 @@
+# Install PyTorch with CUDA first (RTX 4050, driver supports CUDA 12.8):
+#   python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#
+# Then install the remaining packages:
+#   python -m pip install -r requirements.txt
+#
+# Verify GPU is detected:
+#   python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+ultralytics>=8.4
+bokeh>=3.4
+pandas>=2.0

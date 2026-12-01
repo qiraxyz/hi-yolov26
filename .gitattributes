@@ -1,0 +1,9 @@
+# Normalize line endings: Git stores LF, checkout uses the OS default.
+* text=auto
+
+# Keep images and model files binary if they are ever added.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
+*.pt binary

@@ -1,0 +1,14 @@
+path: "C:/Users/ariqa/Documents/matkul/smster 5/pengolahan citra/project/home-inspector-model/dataset"
+train: train/images
+val: valid/images
+test: test/images
+
+nc: 4
+names: ['crack', 'hole', 'leak', 'mold']
+
+roboflow:
+  workspace: players-workspace
+  project: home-inspector-r9c5t
+  version: 2
+  license: Private
+  url: https://app.roboflow.com/players-workspace/home-inspector-r9c5t/2

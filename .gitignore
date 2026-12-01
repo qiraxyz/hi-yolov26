@@ -1,0 +1,63 @@
+# ============================================================
+#  Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# ============================================================
+#  IDE / OS
+# ============================================================
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ============================================================
+#  Dataset (kept locally, not committed)
+#  Only dataset/data.yaml is tracked; add images/labels locally.
+# ============================================================
+dataset/*
+!dataset/data.yaml
+
+# ============================================================
+#  Training outputs, weights and exported models
+# ============================================================
+runs/
+weights/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.tflite
+*.mlpackage
+*.torchscript
+
+# ============================================================
+#  Dashboard runtime state
+# ============================================================
+temp_uploads/
+*.log
+roadmap_progress.json
+
+# ============================================================
+#  Third-party tools copied into the project
+# ============================================================
+labeling/
+
+# ============================================================
+#  Local secrets / env files
+# ============================================================
+.env
+.env.*
+*.token
