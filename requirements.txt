@@ -10,3 +10,4 @@
 ultralytics>=8.4
 bokeh>=3.4
 pandas>=2.0
+gradio>=6.0

@@ -29,6 +29,9 @@ desktop.ini
 # ============================================================
 dataset/*
 !dataset/data.yaml
+example/
+dataset.zip
+*.zip
 
 # ============================================================
 #  Training outputs, weights and exported models

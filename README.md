@@ -54,6 +54,9 @@ sepenuhnya di GPU (RTX 4050 Laptop, 6 GB VRAM) dengan konsumsi RAM yang rendah.
   tersimpan otomatis, snapshot project, dan export ke Markdown.
 - **Label converter** — `fix_labels.py` mengubah label polygon campuran menjadi
   bounding box (dengan backup otomatis).
+- **Demo web Gradio** — `app_gradio.py` untuk simulasi upload **gambar** dan
+  **video**: hasil anotasi, tabel deteksi, statistik, perbandingan dengan
+  dataset, saran perbaikan, dan video hasil ber-encoding H.264.
 
 ---
 
@@ -70,6 +73,7 @@ home-inspector-model/
 │   └── documentation-checklist.md  # hasil export dari tab Roadmap
 ├── main.py                       # CLI: train / val / test / predict / export
 ├── dashboard.py                  # dashboard Bokeh (5 tab)
+├── app_gradio.py                 # demo web Gradio: upload gambar & video
 ├── fix_labels.py                 # konversi polygon -> bounding box
 ├── requirements.txt
 ├── .gitignore
@@ -81,7 +85,7 @@ Folder berikut dibuat otomatis saat dipakai dan **tidak di-commit**:
 | Path | Isi |
 |---|---|
 | `runs/detect/<run>/` | `weights/`, `results.csv`, `args.yaml`, grafik evaluasi |
-| `temp_uploads/` | gambar yang di-upload ke tab Model Test |
+| `temp_uploads/` | gambar/video upload dari dashboard & demo Gradio, hasil anotasi |
 | `roadmap_progress.json` | progress checklist Roadmap |
 | `*.pt`, `*.onnx` | bobot model dan hasil export |
 
@@ -97,8 +101,10 @@ Folder berikut dibuat otomatis saat dipakai dan **tidak di-commit**:
 | torchvision | 0.26.0+cu128 |
 | Ultralytics | 8.4.220 |
 | Bokeh | 3.9.2 |
+| Gradio | 6.33 |
 | pandas | 2.3.3 |
 | GPU | NVIDIA dengan driver CUDA 12.8 (diuji: RTX 4050 Laptop 6 GB) |
+| FFmpeg | opsional, untuk video demo (diuji: 7.1.1) |
 
 > PyTorch GPU dipasang **global** (bukan di dalam `.venv`) agar bisa dipakai
 > ulang oleh project lain di mesin yang sama.
@@ -228,6 +234,33 @@ Catatan implementasi:
 - Evaluasi menyimpan grafik ke `runs/detect/<run>/eval-<split>/`.
 - Multiprocessing di Windows aman di dalam Bokeh server karena entry point-nya
   sudah dijaga.
+
+### 3. Demo Web Gradio (`app_gradio.py`)
+
+Demo ringan untuk mensimulasikan upload ke model, tanpa perlu Bokeh:
+
+```powershell
+python app_gradio.py                 # http://127.0.0.1:7860
+python app_gradio.py --port 8080 --open
+python app_gradio.py --share         # link publik sementara (opsional)
+```
+
+| Tab | Isi |
+|---|---|
+| **Gambar** | Upload/klik contoh gambar → **Deteksi gambar**. Hasil: gambar beranotasi, chip statistik (jumlah objek, rata-rata confidence, kecil/sedang/besar, resolusi, waktu inferensi), tabel deteksi (kelas, conf, ukuran, area, koordinat), tabel dataset vs deteksi, dan saran perbaikan dataset. |
+| **Video** | Upload MP4/MOV/AVI → **Proses video**. Video panjang di-sampling otomatis (maks 900 frame), progress bar berjalan, lalu hasil anotasi diputar langsung di browser dan bisa diunduh. |
+
+Catatan:
+
+- Model otomatis memakai `runs/detect/*/weights/best.pt` terbaru; pilih run lain
+  lewat dropdown **Model / run**.
+- Video dikodekan ulang ke **H.264 MP4** memakai FFmpeg sistem agar bisa diputar
+  di browser. Jika FFmpeg tidak ada di `PATH`, demo jatuh ke encoder `mp4v`
+  bawaan OpenCV (beberapa browser mungkin tidak bisa memutarnya).
+- Inference diserialisasi dengan lock supaya aman saat gambar dan video diproses
+  bersamaan di GPU yang sama.
+- File sementara hasil demo disimpan di `temp_uploads/gradio/` (tidak di-commit,
+  dibersihkan otomatis setelah 12 jam).
 
 ---
 
