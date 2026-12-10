@@ -5,9 +5,11 @@
 #    1. Training Config  - configure and launch training, live log
 #    2. Results          - loss/mAP curves, per-class metrics, confusion
 #                          matrix, PR/F1 curves, test-set evaluation
-#    3. Model Test       - upload an image, run inference, inspect
-#                          detections and get dataset improvement hints
-#    4. History & Compare- browse past runs, compare 25/50/100-epoch runs
+#    3. Model Test       - upload an image, optionally preprocess it (CLAHE,
+#                          gamma, denoise, sharpen, ...), run inference, compare
+#                          raw vs preprocessed results and get dataset hints
+#    4. History & Compare- browse past runs, compare 25/50/100-epoch runs,
+#                          per-class dataset table with percentages
 #    5. Roadmap          - documentation checklist with saved progress and a
 #                          live project snapshot
 #
@@ -21,9 +23,11 @@
 import base64
 import html
 import json
+import platform
 import threading
 import time
 from collections import deque
+from importlib import metadata
 from pathlib import Path
 
 import cv2
@@ -34,8 +38,7 @@ from bokeh.io import curdoc
 from bokeh.layouts import column, row
 from bokeh.models import (Button, Checkbox, CheckboxGroup, ColumnDataSource, DataTable,
                           Div, FactorRange, FileInput, LinearColorMapper, MultiSelect,
-                          Select, Slider, Spacer, Spinner, TabPanel, TableColumn,
-                          Tabs, TextInput)
+                          Select, Slider, Spacer, Spinner, TableColumn, TextInput)
 from bokeh.palettes import Category10, Viridis256
 from bokeh.plotting import figure
 from bokeh.transform import dodge
@@ -58,7 +61,9 @@ TOOLS       = "pan,wheel_zoom,box_zoom,reset,save"
 # ------------------------------------------------------------
 # Shared state (written by worker threads, read by UI refresh)
 # ------------------------------------------------------------
-STATE = {"running": False, "inferring": False}
+STATE = {"running": False, "inferring": False, "job": "",
+         "train_name": "", "train_started": 0.0, "train_elapsed": 0.0,
+         "train_error": "", "train_done_v": 0}
 
 LIVE = {"epochs": [], "box": [], "cls": [], "l1": [],
         "map50": [], "map5095": [], "precision": [], "recall": [],
@@ -75,9 +80,11 @@ INFER = {"image": "", "rows": [], "stats": {}, "suggestions": [],
          "version": 0}
 
 HIST = {"dirty": True, "summary": [], "selected": []}
-_UI = {"val_v": -1, "infer_v": -1}
+_UI = {"val_v": -1, "infer_v": -1, "train_v": 0, "cfg_key": None,
+       "ov_key": None, "page": "overview"}
 
-_DATASET = {"key": None, "counts": {}, "areas": {}, "names": []}
+_DATASET = {"key": None, "counts": {}, "areas": {}, "names": [],
+            "splits": {}, "sizes": {}, "images": {}}
 
 
 # ============================================================
@@ -180,16 +187,20 @@ def run_row(run):
 
 
 def dataset_stats(force: bool = False):
-    """Per-class instance counts and box-area distribution from the labels."""
+    """Per-class counts, split counts, box sizes and area stats from the labels."""
     names = class_names()
-    label_dirs = [BASE_DIR / "dataset" / s / "labels" for s in ("train", "valid", "test")]
+    splits = ("train", "valid", "test")
+    label_dirs = [BASE_DIR / "dataset" / s / "labels" for s in splits]
     key = tuple((str(d), d.stat().st_mtime) for d in label_dirs if d.exists())
     if not force and _DATASET["key"] == key and _DATASET["counts"]:
         return _DATASET
 
     counts = {n: 0 for n in names}
     areas = {n: [] for n in names}
-    for label_dir in label_dirs:
+    size_counts = {n: {"small": 0, "medium": 0, "large": 0} for n in names}
+    split_counts = {s: {n: 0 for n in names} for s in splits}
+
+    for split, label_dir in zip(splits, label_dirs):
         for txt in label_dir.glob("*.txt"):
             try:
                 lines = txt.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -205,11 +216,184 @@ def dataset_stats(force: bool = False):
                 except ValueError:
                     continue
                 if 0 <= cid < len(names):
-                    counts[names[cid]] += 1
-                    areas[names[cid]].append(w * h)
+                    name = names[cid]
+                    counts[name] += 1
+                    split_counts[split][name] += 1
+                    areas[name].append(w * h)
+                    bucket = "small" if w * h < 0.02 else ("medium" if w * h < 0.10 else "large")
+                    size_counts[name][bucket] += 1
 
-    _DATASET.update(key=key, counts=counts, areas=areas, names=names)
+    image_counts = {}
+    for split in splits:
+        folder = BASE_DIR / "dataset" / split / "images"
+        image_counts[split] = sum(1 for _ in folder.glob("*")) if folder.exists() else 0
+
+    _DATASET.update(key=key, counts=counts, areas=areas, names=names,
+                    splits=split_counts, sizes=size_counts, images=image_counts)
     return _DATASET
+
+
+# ============================================================
+# PREPROCESSING (applied before inference in the Model Test tab)
+# ============================================================
+PREPROCESS_OPTIONS = [
+    ("grayscale", "Grayscale (luma)"),
+    ("clahe", "CLAHE (adaptive contrast)"),
+    ("hist_eq", "Histogram equalization"),
+    ("gamma", "Gamma correction"),
+    ("brightness", "Brightness / contrast"),
+    ("gaussian", "Gaussian blur (denoise)"),
+    ("median", "Median blur (salt & pepper)"),
+    ("bilateral", "Bilateral filter (edge-preserving)"),
+    ("nlm", "Non-local means denoise"),
+    ("sharpen", "Unsharp mask (sharpen)"),
+]
+
+PREPROCESS_PRESETS = {
+    "none": ([], dict(gamma=1.0, brightness=0, contrast=1.0, kernel=5, amount=1.0)),
+    "low_light": (["gamma", "clahe"],
+                  dict(gamma=1.8, brightness=25, contrast=1.05, kernel=5, amount=1.0)),
+    "low_contrast": (["clahe", "hist_eq"],
+                     dict(gamma=1.0, brightness=0, contrast=1.15, kernel=5, amount=1.0)),
+    "noisy": (["median", "bilateral"],
+              dict(gamma=1.0, brightness=0, contrast=1.0, kernel=5, amount=1.0)),
+    "blurred": (["sharpen"],
+                dict(gamma=1.0, brightness=0, contrast=1.0, kernel=5, amount=1.2)),
+    "shadow": (["gamma", "brightness"],
+               dict(gamma=1.5, brightness=18, contrast=1.1, kernel=5, amount=1.0)),
+}
+
+PREPROCESS_PRESET_OPTIONS = [
+    ("none", "None (raw image)"),
+    ("low_light", "Low light / dark photo"),
+    ("low_contrast", "Low contrast / hazy"),
+    ("noisy", "Noisy / grainy"),
+    ("blurred", "Blurred / soft focus"),
+    ("shadow", "Strong shadows"),
+    ("custom", "Custom (pick steps below)"),
+]
+
+
+def pct(value, digits: int = 1) -> str:
+    """Format a 0..1 ratio as a percentage string."""
+    if value is None:
+        return "-"
+    try:
+        return f"{float(value) * 100:.{digits}f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def b64_image(bgr) -> str:
+    ok, buf = cv2.imencode(".png", bgr)
+    if not ok:
+        return ""
+    return "data:image/png;base64," + base64.b64encode(buf).decode()
+
+
+def apply_preprocessing(img, options, gamma: float = 1.0, brightness: float = 0,
+                        contrast: float = 1.0, kernel: int = 5,
+                        amount: float = 1.0):
+    """Apply the selected preprocessing steps in a fixed, readable order.
+
+    Returns (processed_bgr, elapsed_ms).
+    """
+    started = time.perf_counter()
+    out = img.copy()
+    options = set(options or [])
+    kernel = max(3, int(kernel))
+    if kernel % 2 == 0:
+        kernel += 1
+
+    if "grayscale" in options:
+        gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+        out = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    if "clahe" in options:
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        l_chan = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_chan)
+        out = cv2.cvtColor(cv2.merge([l_chan, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+
+    if "hist_eq" in options:
+        ycrcb = cv2.cvtColor(out, cv2.COLOR_BGR2YCrCb)
+        y_chan, cr, cb = cv2.split(ycrcb)
+        y_chan = cv2.equalizeHist(y_chan)
+        out = cv2.cvtColor(cv2.merge([y_chan, cr, cb]), cv2.COLOR_YCrCb2BGR)
+
+    if "gamma" in options and gamma > 0:
+        inv = 1.0 / float(gamma)
+        lut = np.array([((i / 255.0) ** inv) * 255 for i in range(256)],
+                       dtype=np.uint8)
+        out = cv2.LUT(out, lut)
+
+    if "brightness" in options:
+        out = cv2.convertScaleAbs(out, alpha=float(contrast), beta=float(brightness))
+
+    if "gaussian" in options:
+        out = cv2.GaussianBlur(out, (kernel, kernel), 0)
+
+    if "median" in options:
+        out = cv2.medianBlur(out, kernel)
+
+    if "bilateral" in options:
+        out = cv2.bilateralFilter(out, 7, 60, 60)
+
+    if "nlm" in options:
+        out = cv2.fastNlMeansDenoisingColored(out, None, 5, 5, 7, 21)
+
+    if "sharpen" in options and amount > 0:
+        blurred = cv2.GaussianBlur(out, (0, 0), 1.2)
+        out = cv2.addWeighted(out, 1.0 + float(amount), blurred, -float(amount), 0)
+
+    return out, (time.perf_counter() - started) * 1000.0
+
+
+def selected_prep_options() -> list[str]:
+    return [PREPROCESS_OPTIONS[i][0] for i in prep_opts.active
+            if 0 <= i < len(PREPROCESS_OPTIONS)]
+
+
+def prep_params() -> dict:
+    return dict(gamma=float(prep_gamma.value), brightness=float(prep_bright.value),
+                contrast=float(prep_contrast.value), kernel=int(prep_kernel.value),
+                amount=float(prep_sharpen.value))
+
+
+def latest_upload():
+    files = list(UPLOAD_DIR.glob("upload_*"))
+    return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+
+def extract_result(result, names_map):
+    """Turn one Ultralytics result into table rows, stats and per-class confs."""
+    h, w = result.orig_shape
+    rows = []
+    counts = {}
+    confs = {}
+    sizes = {"small": 0, "medium": 0, "large": 0}
+    for b in result.boxes:
+        cid = int(b.cls[0])
+        name = names_map[cid]
+        c = float(b.conf[0])
+        x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
+        area = (x2 - x1) * (y2 - y1) / (w * h)
+        size = "small" if area < 0.02 else ("medium" if area < 0.10 else "large")
+        sizes[size] += 1
+        counts[name] = counts.get(name, 0) + 1
+        confs.setdefault(name, []).append(c)
+        rows.append({"class": name, "conf": c, "size": size, "area": area * 100,
+                     "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+    rows.sort(key=lambda r_: r_["conf"], reverse=True)
+    stats = {
+        "total": len(rows),
+        "avg_conf": float(np.mean([r_["conf"] for r_ in rows])) if rows else 0.0,
+        "counts": counts,
+        "width": w,
+        "height": h,
+        **sizes,
+    }
+    return rows, stats, confs
 
 
 # ============================================================
@@ -289,10 +473,16 @@ def train_worker(cfg: dict):
         log("Training completed. Best weights:")
         log(str(RUNS_DIR / cfg["name"] / "weights" / "best.pt"))
         HIST["dirty"] = True
+        STATE["train_error"] = ""
     except Exception as exc:  # noqa: BLE001
+        STATE["train_error"] = str(exc)
         log(f"ERROR during training: {exc}")
     finally:
+        STATE["train_elapsed"] = (time.time() - STATE["train_started"]
+                                  if STATE["train_started"] else 0.0)
         STATE["running"] = False
+        STATE["job"] = ""
+        STATE["train_done_v"] += 1
 
 
 # ============================================================
@@ -334,9 +524,9 @@ def val_worker(run: str, split: str, imgsz: int, device: str):
             VAL["cm_labels"] = names + ["background"]
 
         VAL["summary"] = (
-            f"<b>Overall ({split}):</b> Precision {box.mp:.3f} &nbsp;|&nbsp; "
-            f"Recall {box.mr:.3f} &nbsp;|&nbsp; mAP@0.5 {box.map50:.3f} "
-            f"&nbsp;|&nbsp; mAP@0.5:0.95 {box.map:.3f}")
+            f"<b>Overall ({split}):</b> Precision {pct(box.mp)} &nbsp;|&nbsp; "
+            f"Recall {pct(box.mr)} &nbsp;|&nbsp; mAP@0.5 {pct(box.map50)} "
+            f"&nbsp;|&nbsp; mAP@0.5:0.95 {pct(box.map)}")
 
         save_dir = Path(getattr(metrics, "save_dir", ""))
         images = {}
@@ -353,14 +543,53 @@ def val_worker(run: str, split: str, imgsz: int, device: str):
         VAL["images"] = images
         VAL["version"] += 1
 
-        log(f"Evaluation done: P {box.mp:.3f} | R {box.mr:.3f} | "
-            f"mAP50 {box.map50:.3f} | mAP50-95 {box.map:.3f}")
+        log(f"Evaluation done: P {pct(box.mp)} | R {pct(box.mr)} | "
+            f"mAP50 {pct(box.map50)} | mAP50-95 {pct(box.map)}")
     except Exception as exc:  # noqa: BLE001
         log(f"ERROR during validation: {exc}")
         VAL["summary"] = f"<b style='color:#c0392b;'>Evaluation failed: {exc}</b>"
         VAL["version"] += 1
     finally:
         STATE["running"] = False
+        STATE["job"] = ""
+
+
+def training_result_rows(name: str):
+    """Metrics and artifacts of a finished run, ready for a table."""
+    info = run_row(name)
+    run_dir = RUNS_DIR / name
+    weights = run_dir / "weights" / "best.pt"
+    elapsed = STATE.get("train_elapsed") or 0.0
+    if elapsed >= 60:
+        duration = f"{int(elapsed // 60)} min {int(elapsed % 60)} s"
+    elif elapsed:
+        duration = f"{elapsed:.0f} s"
+    else:
+        duration = "-"
+    weights_size = f"{weights.stat().st_size / 1e6:.1f} MB" if weights.exists() else "-"
+
+    if info:
+        rows = [
+            ("Status", "Completed"),
+            ("Run name", name),
+            ("Epochs finished", str(info["epochs"])),
+            ("Best mAP@0.5", pct(info["best_map50"])),
+            ("Best mAP@0.5:0.95", pct(info["best_map5095"])),
+            ("Precision (last epoch)", pct(info["precision"])),
+            ("Recall (last epoch)", pct(info["recall"])),
+            ("Training duration", duration),
+            ("Best weights", str(weights) if weights.exists() else "not found"),
+            ("Weights size", weights_size),
+        ]
+    else:
+        rows = [
+            ("Status", "Completed (results.csv not found)"),
+            ("Run name", name),
+            ("Training duration", duration),
+            ("Best weights", str(weights) if weights.exists() else "not found"),
+            ("Weights size", weights_size),
+        ]
+    return rows
 
 
 # ============================================================
@@ -440,8 +669,47 @@ def build_suggestions(stats, det_rows):
     return tips
 
 
+def compare_rows(classes, baseline, stats, rows):
+    """Per-class table comparing raw vs preprocessed detections (percentages)."""
+    base_counts = baseline["stats"].get("counts", {})
+    base_confs, proc_confs = {}, {}
+    for r in baseline["rows"]:
+        base_confs.setdefault(r["class"], []).append(r["conf"])
+    for r in rows:
+        proc_confs.setdefault(r["class"], []).append(r["conf"])
+
+    out = {k: [] for k in ("cls", "base_n", "base_conf", "proc_n",
+                           "proc_conf", "d_conf", "d_n")}
+
+    def add(name, base_n, base_conf, proc_n, proc_conf):
+        out["cls"].append(name)
+        out["base_n"].append(base_n)
+        out["proc_n"].append(proc_n)
+        out["base_conf"].append(pct(base_conf) if base_conf is not None else "-")
+        out["proc_conf"].append(pct(proc_conf) if proc_conf is not None else "-")
+        if base_conf is not None and proc_conf is not None:
+            out["d_conf"].append(f"{(proc_conf - base_conf) * 100:+.1f} pp")
+        else:
+            out["d_conf"].append("-")
+        out["d_n"].append(f"{proc_n - base_n:+d}")
+
+    for c in classes:
+        add(c, base_counts.get(c, 0),
+            float(np.mean(base_confs[c])) if c in base_confs else None,
+            stats["counts"].get(c, 0),
+            float(np.mean(proc_confs[c])) if c in proc_confs else None)
+
+    all_base = [v for vals in base_confs.values() for v in vals]
+    all_proc = [v for vals in proc_confs.values() for v in vals]
+    add("TOTAL", sum(base_counts.values()),
+        float(np.mean(all_base)) if all_base else None,
+        sum(stats["counts"].values()),
+        float(np.mean(all_proc)) if all_proc else None)
+    return out
+
+
 def infer_worker(image_path: Path, run: str, device: str, imgsz: int,
-                 conf: float, iou: float):
+                 conf: float, iou: float, prep_options=None, prep_args=None):
     try:
         from ultralytics import YOLO
         weights = RUNS_DIR / run / "weights" / "best.pt"
@@ -451,52 +719,54 @@ def infer_worker(image_path: Path, run: str, device: str, imgsz: int,
             log(f"No weights found for run '{run}'.")
             return
 
+        frame = cv2.imread(str(image_path))
+        if frame is None:
+            raise RuntimeError(f"Could not read image {image_path.name}")
+
         model = YOLO(str(weights))
-        results = model.predict(source=str(image_path), imgsz=imgsz, conf=conf,
-                                iou=iou, device=device, verbose=False)
-        r = results[0]
+        prep_options = list(prep_options or [])
+        prep_args = dict(prep_args or {})
+        if prep_options:
+            processed, prep_ms = apply_preprocessing(frame, prep_options, **prep_args)
+        else:
+            processed, prep_ms = frame, 0.0
 
-        plotted = r.plot()                       # BGR ndarray
-        ok, buf = cv2.imencode(".png", plotted)
-        if ok:
-            INFER["image"] = "data:image/png;base64," + base64.b64encode(buf).decode()
+        def predict(img):
+            return model.predict(source=img, imgsz=imgsz, conf=conf, iou=iou,
+                                 device=device, verbose=False)[0]
 
-        h, w = r.orig_shape
-        rows = []
-        counts = {}
-        confs = {}
-        sizes = {"small": 0, "medium": 0, "large": 0}
-        for b in r.boxes:
-            cid = int(b.cls[0])
-            name = model.names[cid]
-            c = float(b.conf[0])
-            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
-            area = (x2 - x1) * (y2 - y1) / (w * h)
-            size = "small" if area < 0.02 else ("medium" if area < 0.10 else "large")
-            sizes[size] += 1
-            counts[name] = counts.get(name, 0) + 1
-            confs.setdefault(name, []).append(c)
-            rows.append({"class": name, "conf": c, "size": size, "area": area * 100,
-                         "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+        baseline = None
+        if prep_options:
+            base_rows, base_stats, _ = extract_result(predict(frame), model.names)
+            baseline = {"rows": base_rows, "stats": base_stats}
 
-        rows.sort(key=lambda r_: r_["conf"], reverse=True)
-        stats = {
-            "total": len(rows),
-            "avg_conf": float(np.mean([r_["conf"] for r_ in rows])) if rows else 0.0,
-            "counts": counts,
-            "width": w,
-            "height": h,
-            **sizes,
-        }
-        INFER["rows"] = rows
-        INFER["stats"] = stats
-        INFER["det_counts"] = counts
-        INFER["avg_conf"] = {k: float(np.mean(v)) for k, v in confs.items()}
-        INFER["ds_counts"] = dataset_stats()["counts"]
-        INFER["classes"] = sorted(set(list(model.names.values())))
-        INFER["suggestions"] = build_suggestions(stats, rows)
+        started = time.perf_counter()
+        r = predict(processed)
+        infer_ms = (time.perf_counter() - started) * 1000.0
+
+        rows, stats, confs = extract_result(r, model.names)
+        classes = sorted(set(model.names.values()))
+
+        INFER.update(
+            image=b64_image(r.plot()),
+            preview={"orig": b64_image(frame), "proc": b64_image(processed),
+                     "prep_ms": prep_ms, "options": prep_options},
+            rows=rows,
+            stats=stats,
+            baseline=baseline,
+            det_counts=stats["counts"],
+            avg_conf={k: float(np.mean(v)) for k, v in confs.items()},
+            ds_counts=dataset_stats()["counts"],
+            classes=classes,
+            time_ms=infer_ms,
+            prep_ms=prep_ms,
+            preprocessed=bool(prep_options),
+            suggestions=build_suggestions(stats, rows),
+        )
         INFER["version"] += 1
-        log(f"Inference on {image_path.name}: {len(rows)} object(s) detected.")
+        extra = f" (preprocessing: {prep_ms:.0f} ms)" if prep_options else ""
+        log(f"Inference on {image_path.name}: {len(rows)} object(s) detected"
+            f" in {infer_ms:.0f} ms{extra}.")
     except Exception as exc:  # noqa: BLE001
         log(f"ERROR during inference: {exc}")
         INFER["suggestions"] = [f"Inference failed: {exc}"]
@@ -586,48 +856,65 @@ def header(text: str) -> Div:
     return Div(text=f"<h3 style='margin:4px 0;color:#2c3e50;'>{text}</h3>")
 
 
-model_select = Select(title="Model size (YOLO26)", value="yolo26n.pt", width=250,
+model_select = Select(title="Model size (YOLO26)", value="yolo26n.pt",
+                      sizing_mode="stretch_width",
                       options=[("yolo26n.pt", "yolo26n - nano (fastest)"),
                                ("yolo26s.pt", "yolo26s - small"),
                                ("yolo26m.pt", "yolo26m - medium"),
                                ("yolo26l.pt", "yolo26l - large"),
                                ("yolo26x.pt", "yolo26x - xlarge (most accurate)")])
-auto_name    = Checkbox(label="Auto-name run as <model>-<epochs>ep", active=True, width=250)
-run_name     = TextInput(title="Run name", value=DEFAULT_RUN, width=250)
-device_sel   = Select(title="Device", value="0", width=250,
+auto_name    = Checkbox(label="Auto-name run as <model>-<epochs>ep", active=True,
+                        sizing_mode="stretch_width")
+run_name     = TextInput(title="Run name", value=DEFAULT_RUN,
+                         sizing_mode="stretch_width")
+device_sel   = Select(title="Device", value="0", sizing_mode="stretch_width",
                       options=[("0", "GPU 0"), ("cpu", "CPU")])
-workers_sp   = Spinner(title="Data loader workers", low=0, high=16, step=1, value=2, width=110)
-seed_sp      = Spinner(title="Seed", low=0, step=1, value=42, width=110)
-cache_sel    = Select(title="Dataset cache", value="none", width=250,
+workers_sp   = Spinner(title="Data loader workers", low=0, high=16, step=1, value=2,
+                       sizing_mode="stretch_width")
+seed_sp      = Spinner(title="Seed", low=0, step=1, value=42,
+                       sizing_mode="stretch_width")
+cache_sel    = Select(title="Dataset cache", value="none", sizing_mode="stretch_width",
                       options=[("none", "None (lowest RAM, GPU-bound)"),
                                ("disk", "Disk cache"),
                                ("ram", "RAM cache (fast, high RAM)")])
-amp_cb       = Checkbox(label="AMP (mixed precision, recommended)", active=True, width=250)
+amp_cb       = Checkbox(label="AMP (mixed precision, recommended)", active=True,
+                        sizing_mode="stretch_width")
 
-epochs_sl    = Slider(title="Epochs", start=10, end=500, step=5, value=100)
-imgsz_sl     = Slider(title="Image size (px)", start=320, end=1280, step=32, value=640)
-batch_sl     = Slider(title="Batch size", start=1, end=64, step=1, value=16)
-patience_sl  = Slider(title="Early stopping patience", start=0, end=100, step=1, value=30)
+epochs_sl    = Slider(title="Epochs", start=10, end=500, step=5, value=100,
+                      sizing_mode="stretch_width")
+imgsz_sl     = Slider(title="Image size (px)", start=320, end=1280, step=32, value=640,
+                      sizing_mode="stretch_width")
+batch_sl     = Slider(title="Batch size", start=1, end=64, step=1, value=16,
+                      sizing_mode="stretch_width")
+patience_sl  = Slider(title="Early stopping patience", start=0, end=100, step=1, value=30,
+                      sizing_mode="stretch_width")
 
-optimizer_sel = Select(title="Optimizer", value="auto", width=250,
-                       options=["auto", "SGD", "Adam", "AdamW", "Adamax", "NAdam", "RAdam", "RMSProp"])
-lr0_sp       = Spinner(title="Initial learning rate (lr0)", low=0.0, high=0.1, step=0.001,
-                       value=0.01, width=150)
+optimizer_sel = Select(title="Optimizer", value="auto", sizing_mode="stretch_width",
+                       options=["auto", "SGD", "Adam", "AdamW", "Adamax", "NAdam",
+                                "RAdam", "RMSProp"])
+lr0_sp       = Spinner(title="Initial learning rate (lr0)", low=0.0, high=0.1,
+                       step=0.001, value=0.01, sizing_mode="stretch_width")
 
-degrees_sl   = Slider(title="Augmentation: rotation (deg)", start=0, end=45, step=1, value=10)
-scale_sl     = Slider(title="Augmentation: scale +-", start=0, end=1, step=0.05, value=0.5)
+degrees_sl   = Slider(title="Augmentation: rotation (deg)", start=0, end=45, step=1,
+                      value=10, sizing_mode="stretch_width")
+scale_sl     = Slider(title="Augmentation: scale +-", start=0, end=1, step=0.05,
+                      value=0.5, sizing_mode="stretch_width")
 fliplr_sl    = Slider(title="Augmentation: horizontal flip (prob.)", start=0, end=1,
-                      step=0.05, value=0.5)
-mosaic_sl    = Slider(title="Mosaic (prob.)", start=0, end=1, step=0.05, value=1.0)
-mixup_sl     = Slider(title="MixUp (prob.)", start=0, end=1, step=0.05, value=0.0)
+                      step=0.05, value=0.5, sizing_mode="stretch_width")
+mosaic_sl    = Slider(title="Mosaic (prob.)", start=0, end=1, step=0.05, value=1.0,
+                      sizing_mode="stretch_width")
+mixup_sl     = Slider(title="MixUp (prob.)", start=0, end=1, step=0.05, value=0.0,
+                      sizing_mode="stretch_width")
 
-start_btn    = Button(label="Start training", button_type="danger", width=250)
-gpu_preset   = Button(label="Apply GPU-bound preset", button_type="default", width=250)
-status_div   = Div(text="", width=520)
-log_div      = Div(text=render_log(), height=430, width=560,
-                   styles={"overflow-y": "auto", "background": "#111",
-                           "color": "#c8ffc8", "padding": "10px",
-                           "border-radius": "6px"})
+start_btn    = Button(label="Start training", button_type="danger",
+                      sizing_mode="stretch_width")
+gpu_preset   = Button(label="Apply GPU-bound preset", button_type="default",
+                      sizing_mode="stretch_width")
+status_div   = Div(text="", sizing_mode="stretch_width")
+log_div      = Div(text=render_log(), height=430, sizing_mode="stretch_width",
+                   styles={"overflow-y": "auto", "background": "#0b1220",
+                           "color": "#bbf7d0", "padding": "12px",
+                           "border-radius": "12px", "font-family": "Consolas, monospace"})
 
 TRAIN_CONTROLS = [model_select, auto_name, run_name, device_sel, workers_sp,
                   seed_sp, cache_sel, amp_cb, epochs_sl, imgsz_sl, batch_sl,
@@ -638,21 +925,29 @@ TRAIN_CONTROLS = [model_select, auto_name, run_name, device_sel, workers_sp,
 # ============================================================
 # RESULTS TAB WIDGETS
 # ============================================================
-run_select    = Select(title="Run", value=DEFAULT_RUN, width=280, options=[DEFAULT_RUN])
-split_sel     = Select(title="Split", value="val", width=110,
+run_select    = Select(title="Run", value=DEFAULT_RUN, sizing_mode="stretch_width",
+                       options=[DEFAULT_RUN])
+split_sel     = Select(title="Split", value="val", sizing_mode="stretch_width",
                        options=[("val", "valid"), ("test", "test")])
-eval_btn      = Button(label="Run evaluation", button_type="success", width=140)
-load_btn      = Button(label="Load results.csv", button_type="primary", width=150)
-kpi_div       = Div(text="<i>No results loaded yet.</i>", sizing_mode="stretch_width")
+eval_btn      = Button(label="Run evaluation", button_type="success",
+                       sizing_mode="stretch_width")
+load_btn      = Button(label="Load results.csv", button_type="primary",
+                       sizing_mode="stretch_width")
+kpi_src = ColumnDataSource(dict(metric=[], value=[]))
+kpi_table = DataTable(source=kpi_src, height=250, reorderable=False, index_position=None,
+                      sizing_mode="stretch_width",
+                      columns=[TableColumn(field="metric", title="Metric", width=170),
+                               TableColumn(field="value", title="Value", width=190)])
 val_summary   = Div(text="", sizing_mode="stretch_width")
 
 cls_src = ColumnDataSource(dict(cls=[], precision=[], recall=[], map50=[], map5095=[]))
-cls_table = DataTable(source=cls_src, width=520, height=260, reorderable=False,
-                      columns=[TableColumn(field="cls", title="Class"),
-                               TableColumn(field="precision", title="Precision", width=100),
-                               TableColumn(field="recall", title="Recall", width=90),
-                               TableColumn(field="map50", title="mAP@0.5", width=100),
-                               TableColumn(field="map5095", title="mAP@0.5:0.95", width=120)])
+cls_table = DataTable(source=cls_src, height=260, reorderable=False, index_position=None,
+                      sizing_mode="stretch_width",
+                      columns=[TableColumn(field="cls", title="Class", width=80),
+                               TableColumn(field="precision", title="Prec.", width=70),
+                               TableColumn(field="recall", title="Recall", width=70),
+                               TableColumn(field="map50", title="mAP50", width=70),
+                               TableColumn(field="map5095", title="mAP50-95", width=85)])
 
 img_cm      = Div(text="<i>No image yet.</i>", sizing_mode="stretch_width")
 img_cm_norm = Div(text="<i>No image yet.</i>", sizing_mode="stretch_width")
@@ -663,20 +958,55 @@ img_f1      = Div(text="<i>No image yet.</i>", sizing_mode="stretch_width")
 # ============================================================
 # MODEL TEST TAB WIDGETS
 # ============================================================
-infer_run   = Select(title="Model / run", value=DEFAULT_RUN, width=280, options=[DEFAULT_RUN])
-infer_dev   = Select(title="Device", value="0", width=140, options=[("0", "GPU 0"), ("cpu", "CPU")])
-infer_imgsz = Slider(title="Image size", start=320, end=1280, step=32, value=640, width=280)
-infer_conf  = Slider(title="Confidence threshold", start=0.05, end=0.9, step=0.05, value=0.25, width=280)
-infer_iou   = Slider(title="NMS IoU threshold", start=0.1, end=0.9, step=0.05, value=0.45, width=280)
-upload      = FileInput(accept="image/*", width=280)
-infer_btn   = Button(label="Run detection", button_type="success", width=280)
+infer_run   = Select(title="Model / run", value=DEFAULT_RUN, sizing_mode="stretch_width",
+                     options=[DEFAULT_RUN])
+infer_dev   = Select(title="Device", value="0", sizing_mode="stretch_width",
+                     options=[("0", "GPU 0"), ("cpu", "CPU")])
+infer_imgsz = Slider(title="Image size", start=320, end=1280, step=32, value=640,
+                     sizing_mode="stretch_width")
+infer_conf  = Slider(title="Confidence threshold", start=0.05, end=0.9, step=0.05,
+                     value=0.25, sizing_mode="stretch_width")
+infer_iou   = Slider(title="NMS IoU threshold", start=0.1, end=0.9, step=0.05,
+                     value=0.45, sizing_mode="stretch_width")
+upload      = FileInput(accept="image/*", sizing_mode="stretch_width")
+infer_btn   = Button(label="Run detection", button_type="success",
+                     sizing_mode="stretch_width")
+preview_btn = Button(label="Preview preprocessing", button_type="default",
+                     sizing_mode="stretch_width")
 
 infer_img   = Div(text="<i>Upload an image, then click Run detection.</i>",
                   sizing_mode="stretch_width")
-infer_stats = Div(text="", sizing_mode="stretch_width")
+infer_note  = Div(text="", sizing_mode="stretch_width")
 infer_tips  = Div(text="", sizing_mode="stretch_width")
+
+# Run summary as a table (not free text), values converted to percentages.
+sum_src = ColumnDataSource(dict(metric=[], value=[]))
+sum_table = DataTable(source=sum_src, height=300, reorderable=False, index_position=None,
+                      sizing_mode="stretch_width",
+                      columns=[TableColumn(field="metric", title="Metric", width=170),
+                               TableColumn(field="value", title="Value", width=190)])
+
+# Preprocessing controls: a visible list of every step that can be selected.
+prep_preset   = Select(title="Preset", value="none", sizing_mode="stretch_width",
+                       options=PREPROCESS_PRESET_OPTIONS)
+prep_opts     = CheckboxGroup(labels=[label for _, label in PREPROCESS_OPTIONS],
+                              active=[], sizing_mode="stretch_width")
+prep_gamma    = Slider(title="Gamma (for gamma step)", start=0.4, end=2.5, step=0.1,
+                       value=1.0, sizing_mode="stretch_width")
+prep_bright   = Slider(title="Brightness (for brightness step)", start=-60, end=60,
+                       step=5, value=0, sizing_mode="stretch_width")
+prep_contrast = Slider(title="Contrast (for brightness step)", start=0.5, end=2.0,
+                       step=0.05, value=1.0, sizing_mode="stretch_width")
+prep_kernel   = Spinner(title="Kernel (odd, blur/median)", low=3, high=15, step=2,
+                        value=5, sizing_mode="stretch_width")
+prep_sharpen  = Slider(title="Sharpen amount", start=0.0, end=2.0, step=0.1,
+                       value=1.0, sizing_mode="stretch_width")
+prep_preview  = Div(text="<i>Choose preprocessing steps and click "
+                         "<b>Preview preprocessing</b>.</i>",
+                    sizing_mode="stretch_width")
+
 det_src = ColumnDataSource(dict(cls=[], conf=[], size=[], area=[], x1=[], y1=[], x2=[], y2=[]))
-det_table = DataTable(source=det_src, height=220, sizing_mode="stretch_width", reorderable=False,
+det_table = DataTable(source=det_src, height=260, sizing_mode="stretch_width", reorderable=False, index_position=None,
                       columns=[TableColumn(field="cls", title="Class"),
                                TableColumn(field="conf", title="Conf", width=80),
                                TableColumn(field="size", title="Size", width=80),
@@ -686,39 +1016,73 @@ det_table = DataTable(source=det_src, height=220, sizing_mode="stretch_width", r
                                TableColumn(field="x2", title="x2", width=70),
                                TableColumn(field="y2", title="y2", width=70)])
 
-cmp_src = ColumnDataSource(dict(cls=[], dataset=[], detected=[], avg_conf=[]))
-cmp_table = DataTable(source=cmp_src, height=220, width=520, reorderable=False,
+# Baseline (raw) vs preprocessed comparison
+prep_src = ColumnDataSource(dict(cls=[], base_n=[], base_conf=[], proc_n=[],
+                                 proc_conf=[], d_conf=[], d_n=[]))
+prep_table = DataTable(source=prep_src, height=240, sizing_mode="stretch_width",
+                       reorderable=False, index_position=None,
+                       columns=[TableColumn(field="cls", title="Class", width=90),
+                                TableColumn(field="base_n", title="Raw count", width=80),
+                                TableColumn(field="base_conf", title="Raw conf", width=80),
+                                TableColumn(field="proc_n", title="Prep count", width=80),
+                                TableColumn(field="proc_conf", title="Prep conf", width=80),
+                                TableColumn(field="d_conf", title="Δ conf", width=80),
+                                TableColumn(field="d_n", title="Δ count", width=80)])
+
+cmp_src = ColumnDataSource(dict(cls=[], dataset=[], ds_share=[], detected=[],
+                                det_share=[], avg_conf=[]))
+cmp_table = DataTable(source=cmp_src, height=240, reorderable=False, index_position=None,
+                      sizing_mode="stretch_width",
                       columns=[TableColumn(field="cls", title="Class"),
-                               TableColumn(field="dataset", title="Dataset instances", width=140),
-                               TableColumn(field="detected", title="Detected here", width=120),
+                               TableColumn(field="dataset", title="Dataset", width=80),
+                               TableColumn(field="ds_share", title="Share", width=80),
+                               TableColumn(field="detected", title="Detected", width=80),
+                               TableColumn(field="det_share", title="Share", width=80),
                                TableColumn(field="avg_conf", title="Avg conf", width=90)])
 
 
 # ============================================================
 # HISTORY TAB WIDGETS
 # ============================================================
-hist_select = MultiSelect(title="Runs to compare", size=8, width=280,
+hist_select = MultiSelect(title="Runs to compare", size=8, sizing_mode="stretch_width",
                           options=list_runs() or [DEFAULT_RUN], value=[])
-hist_refresh = Button(label="Refresh runs", button_type="default", width=140)
-hist_compare = Button(label="Compare selected", button_type="primary", width=160)
+hist_refresh = Button(label="Refresh runs", button_type="default",
+                      sizing_mode="stretch_width")
+hist_compare = Button(label="Compare selected", button_type="primary",
+                      sizing_mode="stretch_width")
 
 hist_src = ColumnDataSource(dict(run=[], epochs=[], best_map50=[], best_map5095=[],
                                  precision=[], recall=[], train_min=[]))
-hist_table = DataTable(source=hist_src, height=260, sizing_mode="stretch_width", reorderable=False,
-                       columns=[TableColumn(field="run", title="Run", width=220),
-                                TableColumn(field="epochs", title="Epochs", width=80),
-                                TableColumn(field="best_map50", title="Best mAP@0.5", width=120),
-                                TableColumn(field="best_map5095", title="Best mAP@0.5:0.95", width=140),
-                                TableColumn(field="precision", title="Precision", width=100),
-                                TableColumn(field="recall", title="Recall", width=90),
-                                TableColumn(field="train_min", title="Train (min)", width=100)])
+hist_table = DataTable(source=hist_src, height=260, sizing_mode="stretch_width", reorderable=False, index_position=None,
+                       columns=[TableColumn(field="run", title="Run", width=150),
+                                TableColumn(field="epochs", title="Epochs", width=55),
+                                TableColumn(field="best_map50", title="Best mAP@0.5", width=90),
+                                TableColumn(field="best_map5095", title="Best mAP@0.5:0.95", width=105),
+                                TableColumn(field="precision", title="Precision", width=75),
+                                TableColumn(field="recall", title="Recall", width=65),
+                                TableColumn(field="train_min", title="Train (min)", width=75)])
 
-ds_src = ColumnDataSource(dict(cls=[], instances=[], share=[], avg_area=[]))
-ds_table = DataTable(source=ds_src, height=200, width=520, reorderable=False,
-                     columns=[TableColumn(field="cls", title="Class"),
-                              TableColumn(field="instances", title="Instances", width=100),
-                              TableColumn(field="share", title="Share", width=80),
-                              TableColumn(field="avg_area", title="Avg box area %", width=130)])
+ds_src = ColumnDataSource(dict(cls=[], train=[], valid=[], test=[], total=[],
+                               share=[], small_pct=[], avg_area=[]))
+
+
+def _ds_columns():
+    return [TableColumn(field="cls", title="Class", width=80),
+            TableColumn(field="train", title="Train", width=60),
+            TableColumn(field="valid", title="Valid", width=60),
+            TableColumn(field="test", title="Test", width=60),
+            TableColumn(field="total", title="Total", width=60),
+            TableColumn(field="share", title="Share", width=65),
+            TableColumn(field="small_pct", title="Small boxes", width=95),
+            TableColumn(field="avg_area", title="Avg box area", width=100)]
+
+
+ds_info = Div(text="<i>No dataset labels found.</i>", sizing_mode="stretch_width")
+ds_info_mt = Div(text="<i>No dataset labels found.</i>", sizing_mode="stretch_width")
+ds_table = DataTable(source=ds_src, height=260, sizing_mode="stretch_width",
+                     reorderable=False, index_position=None, columns=_ds_columns())
+ds_table_mt = DataTable(source=ds_src, height=260, sizing_mode="stretch_width",
+                        reorderable=False, index_position=None, columns=_ds_columns())
 
 
 # ============================================================
@@ -887,15 +1251,18 @@ for _phase in ROADMAP:
     _ids = [item[0] for item in _phase["items"]]
     _labels = [item[1] for item in _phase["items"]]
     _active = [i for i, iid in enumerate(_ids) if ROADMAP_STATE.get(iid)]
-    _cb = CheckboxGroup(labels=_labels, active=_active, width=470)
+    _cb = CheckboxGroup(labels=_labels, active=_active, sizing_mode="stretch_width")
     _roadmap_groups[_phase["phase"]] = _cb
     _roadmap_ids[_phase["phase"]] = _ids
 
 roadmap_progress = Div(sizing_mode="stretch_width")
 roadmap_snapshot = Div(sizing_mode="stretch_width")
-roadmap_reset = Button(label="Reset checklist", button_type="warning", width=150)
-roadmap_export = Button(label="Export checklist (.md)", button_type="primary", width=190)
-roadmap_refresh = Button(label="Refresh snapshot", button_type="default", width=160)
+roadmap_reset = Button(label="Reset checklist", button_type="warning",
+                       sizing_mode="stretch_width")
+roadmap_export = Button(label="Export checklist (.md)", button_type="primary",
+                        sizing_mode="stretch_width")
+roadmap_refresh = Button(label="Refresh snapshot", button_type="default",
+                         sizing_mode="stretch_width")
 
 
 def roadmap_done_ids() -> dict:
@@ -985,8 +1352,8 @@ def snapshot_rows():
         if row_data:
             rows.append((f"Run '{run}'",
                          f"{row_data['epochs']} epochs, best mAP@0.5 "
-                         f"{row_data['best_map50']:.3f}, "
-                         f"mAP@0.5:0.95 {row_data['best_map5095']:.3f}, "
+                         f"{pct(row_data['best_map50'])}, "
+                         f"mAP@0.5:0.95 {pct(row_data['best_map5095'])}, "
                          f"{row_data['train_min']:.0f} min"))
         evals = [d.name for d in (RUNS_DIR / run).glob("eval-*") if d.is_dir()]
         rows.append((f"Evaluations '{run}'", ", ".join(evals) or "none"))
@@ -1096,8 +1463,8 @@ def collect_config() -> dict:
 
 
 def start_training(event):
-    if STATE["running"]:
-        log("A job is already running.")
+    if STATE["running"] or STATE["inferring"]:
+        log("A job is already running. Wait for it to finish.")
         return
     if not DATA_YAML.exists():
         log(f"ERROR: dataset config not found: {DATA_YAML}")
@@ -1108,13 +1475,25 @@ def start_training(event):
         LIVE[key] = []
     LIVE["best_map50"] = 0.0
 
+    STATE["train_name"] = cfg["name"]
+    STATE["train_started"] = time.time()
+    STATE["train_elapsed"] = 0.0
+    STATE["train_error"] = ""
+    STATE["job"] = "train"
     STATE["running"] = True
+    train_banner.text = ("<div style='background:#eef2ff;border:1px solid #c7d2fe;"
+                         "border-radius:12px;padding:12px 14px;color:#3730a3;'>"
+                         "<b>Training dimulai.</b> Hasil lengkap akan tampil di sini "
+                         "begitu proses selesai.</div>")
+    train_result_src.data = dict(metric=[], value=[])
     for w in TRAIN_CONTROLS:
         w.disabled = True
     threading.Thread(target=train_worker, args=(cfg,), daemon=True).start()
 
 
 def apply_gpu_preset(event):
+    if STATE["running"] or STATE["inferring"]:
+        return
     batch_sl.value = 16
     imgsz_sl.value = 640
     workers_sp.value = 2
@@ -1124,9 +1503,10 @@ def apply_gpu_preset(event):
 
 
 def start_validation(event):
-    if STATE["running"]:
-        log("A job is already running.")
+    if STATE["running"] or STATE["inferring"]:
+        log("A job is already running. Wait for it to finish.")
         return
+    STATE["job"] = "validation"
     STATE["running"] = True
     eval_btn.disabled = True
     threading.Thread(target=val_worker,
@@ -1140,8 +1520,8 @@ def load_run_results():
     df = read_results(run_select.value)
     if df is None:
         log(f"results.csv not found for run '{run_select.value}'.")
-        kpi_div.text = (f"<i style='color:#c0392b;'>No results.csv for run "
-                        f"'{run_select.value}'. Train first or pick another run.</i>")
+        kpi_src.data = dict(metric=["Status"],
+                            value=[f"No results.csv for run '{run_select.value}'."])
         return
 
     epoch = series(df, "epoch")
@@ -1172,33 +1552,36 @@ def load_run_results():
     m5095 = LIVE["map5095"][-1] if LIVE["map5095"] else None
     prec = LIVE["precision"][-1] if LIVE["precision"] else None
     rec = LIVE["recall"][-1] if LIVE["recall"] else None
-    kpi_div.text = (
-        f"<div style='display:flex;gap:24px;flex-wrap:wrap;font-size:14px;'>"
-        f"<div><b>Run</b><br>{run_select.value}</div>"
-        f"<div><b>Epochs</b><br>{n}</div>"
-        f"<div><b>Best mAP@0.5</b><br>{LIVE['best_map50']:.3f}</div>"
-        f"<div><b>Last mAP@0.5</b><br>{'-' if m50 is None else f'{m50:.3f}'}</div>"
-        f"<div><b>Last mAP@0.5:0.95</b><br>{'-' if m5095 is None else f'{m5095:.3f}'}</div>"
-        f"<div><b>Precision</b><br>{'-' if prec is None else f'{prec:.3f}'}</div>"
-        f"<div><b>Recall</b><br>{'-' if rec is None else f'{rec:.3f}'}</div>"
-        f"</div>")
+    kpi_src.data = dict(metric=[
+        "Run", "Epochs", "Best mAP@0.5", "Last mAP@0.5",
+        "Last mAP@0.5:0.95", "Precision", "Recall",
+    ], value=[
+        run_select.value, str(n), pct(LIVE["best_map50"]), pct(m50),
+        pct(m5095), pct(prec), pct(rec),
+    ])
     log(f"Loaded {n} epochs from {run_select.value}/results.csv.")
 
 
 def load_results_clicked(event):
-    if not STATE["running"]:
-        load_run_results()
+    if STATE["running"] or STATE["inferring"]:
+        log("A job is running. Results stay locked until it finishes.")
+        return
+    load_run_results()
 
 
 def upload_selected(attr, old, new):
     if not new:
         return
-    if STATE["inferring"]:
-        log("Inference already running.")
+    if STATE["running"] or STATE["inferring"]:
+        log("A job is running. Upload is locked until it finishes.")
+        upload.value = None
         return
-    if not upload.filename:
-        return
-    path = decode_upload(new, upload.filename)
+    # Bokeh raises UnsetValueError when filename has no value yet.
+    try:
+        name = upload.filename or "upload"
+    except Exception:  # noqa: BLE001
+        name = "upload"
+    path = decode_upload(new, name)
     log(f"Uploaded image saved: {path.name} ({path.stat().st_size / 1024:.0f} KB)")
     INFER["image"] = ""
     INFER["suggestions"] = ["Image received. Click <b>Run detection</b> to process it."]
@@ -1206,21 +1589,75 @@ def upload_selected(attr, old, new):
 
 
 def run_inference(event):
+    if STATE["running"]:
+        log("Training/evaluation is running. Wait for it to finish.")
+        return
     if STATE["inferring"]:
         log("Inference already running.")
         return
-    files = list(UPLOAD_DIR.glob("upload_*"))
-    if not files:
+    path = latest_upload()
+    if not path:
         infer_tips.text = "<b style='color:#c0392b;'>Upload an image first.</b>"
         return
-    path = max(files, key=lambda p: p.stat().st_mtime)
     STATE["inferring"] = True
     infer_btn.disabled = True
     threading.Thread(target=infer_worker,
                      args=(path, infer_run.value, infer_dev.value,
                            int(infer_imgsz.value), float(infer_conf.value),
-                           float(infer_iou.value)),
+                           float(infer_iou.value),
+                           selected_prep_options(), prep_params()),
                      daemon=True).start()
+
+
+def preview_clicked(event):
+    if STATE["running"] or STATE["inferring"]:
+        return
+    path = latest_upload()
+    if not path:
+        prep_preview.text = "<b style='color:#c0392b;'>Upload an image first.</b>"
+        return
+    frame = cv2.imread(str(path))
+    if frame is None:
+        prep_preview.text = ("<b style='color:#c0392b;'>Could not read the uploaded "
+                             "image.</b>")
+        return
+    options = selected_prep_options()
+    if options:
+        processed, elapsed = apply_preprocessing(frame, options, **prep_params())
+    else:
+        processed, elapsed = frame, 0.0
+    INFER["preview"] = {"orig": b64_image(frame), "proc": b64_image(processed),
+                        "prep_ms": elapsed, "options": options}
+    INFER["version"] += 1
+    log(f"Preprocessing preview: {len(options)} step(s), {elapsed:.0f} ms.")
+
+
+_PREP_GUARD = {"busy": False}
+
+
+def prep_preset_changed(attr, old, new):
+    if new == "custom":
+        return
+    active, params = PREPROCESS_PRESETS.get(new, ([], {}))
+    keys = [key for key, _ in PREPROCESS_OPTIONS]
+    _PREP_GUARD["busy"] = True
+    try:
+        prep_opts.active = sorted(keys.index(k) for k in active if k in keys)
+        if params:
+            prep_gamma.value = params["gamma"]
+            prep_bright.value = params["brightness"]
+            prep_contrast.value = params["contrast"]
+            prep_kernel.value = params["kernel"]
+            prep_sharpen.value = params["amount"]
+    finally:
+        _PREP_GUARD["busy"] = False
+
+
+def prep_options_changed(attr, old, new):
+    if _PREP_GUARD["busy"]:
+        return
+    if prep_preset.value not in ("none", "custom"):
+        prep_preset.value = "custom"
 
 
 def refresh_history():
@@ -1232,7 +1669,15 @@ def refresh_history():
     HIST["dirty"] = False
 
     if rows:
-        hist_src.data = {k: [r[k] for r in rows] for k in rows[0]}
+        hist_src.data = dict(
+            run=[r["run"] for r in rows],
+            epochs=[r["epochs"] for r in rows],
+            best_map50=[pct(r["best_map50"]) for r in rows],
+            best_map5095=[pct(r["best_map5095"]) for r in rows],
+            precision=[pct(r["precision"]) for r in rows],
+            recall=[pct(r["recall"]) for r in rows],
+            train_min=[round(r["train_min"], 0) for r in rows],
+        )
         # show every run's best score immediately in the comparison bar chart
         cmp_bar_src.data = dict(run=[r["run"] for r in rows],
                                 best=[r["best_map50"] for r in rows])
@@ -1242,22 +1687,46 @@ def refresh_history():
                              precision=[], recall=[], train_min=[])
 
     ds = dataset_stats()
-    total = sum(ds["counts"].values()) or 1
+    names, counts = ds["names"], ds["counts"]
+    total = sum(counts.values()) or 1
+    small_pct, avg_area = [], []
+    for n in names:
+        boxes = ds["sizes"].get(n, {})
+        n_boxes = sum(boxes.values())
+        small_pct.append(pct(boxes.get("small", 0) / n_boxes) if n_boxes else "-")
+        areas = ds["areas"].get(n, [])
+        avg_area.append(pct(float(np.mean(areas))) if areas else "-")
     ds_src.data = dict(
-        cls=ds["names"],
-        instances=[ds["counts"].get(n, 0) for n in ds["names"]],
-        share=[f"{ds['counts'].get(n, 0) / total:.1%}" for n in ds["names"]],
-        avg_area=[f"{100 * float(np.mean(ds['areas'][n])):.2f}" if ds["areas"].get(n) else "-"
-                  for n in ds["names"]])
+        cls=names,
+        train=[ds["splits"]["train"].get(n, 0) for n in names],
+        valid=[ds["splits"]["valid"].get(n, 0) for n in names],
+        test=[ds["splits"]["test"].get(n, 0) for n in names],
+        total=[counts.get(n, 0) for n in names],
+        share=[pct(counts.get(n, 0) / total) for n in names],
+        small_pct=small_pct,
+        avg_area=avg_area,
+    )
+    images = ds.get("images", {})
+    info_html = (
+        f"<b>Images:</b> train {images.get('train', 0)} &nbsp;|&nbsp; "
+        f"valid {images.get('valid', 0)} &nbsp;|&nbsp; test {images.get('test', 0)} "
+        f"&nbsp;&nbsp; <b>Instances:</b> {sum(counts.values())} across "
+        f"{len(names)} classes")
+    ds_info.text = info_html
+    ds_info_mt.text = info_html
 
 
 def refresh_clicked(event):
+    if STATE["running"] or STATE["inferring"]:
+        return
     refresh_run_options()
     refresh_history()
     log("Run list refreshed.")
 
 
 def compare_clicked(event):
+    if STATE["running"] or STATE["inferring"]:
+        return
     selected = list(hist_select.value)
     if not selected:
         log("Select at least one run to compare.")
@@ -1284,7 +1753,7 @@ def compare_clicked(event):
 
 
 def run_selection_changed(attr, old, new):
-    if new:
+    if new and not STATE["running"] and not STATE["inferring"]:
         load_run_results()
 
 
@@ -1298,6 +1767,9 @@ hist_refresh.on_click(refresh_clicked)
 hist_compare.on_click(compare_clicked)
 upload.on_change("value", upload_selected)
 infer_btn.on_click(run_inference)
+preview_btn.on_click(preview_clicked)
+prep_preset.on_change("value", prep_preset_changed)
+prep_opts.on_change("active", prep_options_changed)
 
 refresh_run_options()
 refresh_history()
@@ -1321,33 +1793,48 @@ push_live_data()
 # PERIODIC UI REFRESH
 # ============================================================
 def refresh_ui():
-    # status badge
-    if STATE["running"]:
-        status_div.text = "<span style='color:#b7950b;font-weight:bold;'>&#9679; Job running...</span>"
-    else:
-        for w in TRAIN_CONTROLS:
-            w.disabled = False
-        eval_btn.disabled = False
-        status_div.text = "<span style='color:#1e8449;font-weight:bold;'>&#9679; Ready</span>"
+    # Lock every feature that could collide with a running job.
+    busy = STATE["running"] or STATE["inferring"]
+    for w in ALL_LOCKABLE:
+        w.disabled = busy
 
-    infer_btn.disabled = STATE["inferring"]
+    if STATE["running"]:
+        if STATE.get("job") == "train":
+            side_status.text = status_card("&#9679; Training berjalan", "#f59e0b",
+                                           "Fitur lain dikunci sampai training selesai.")
+            status_div.text = "<span style='color:#b45309;font-weight:700;'>&#9679; Training berjalan...</span>"
+        else:
+            side_status.text = status_card("&#9679; Evaluasi berjalan", "#f59e0b",
+                                           "Fitur lain dikunci sampai evaluasi selesai.")
+            status_div.text = "<span style='color:#b45309;font-weight:700;'>&#9679; Evaluasi berjalan...</span>"
+    elif STATE["inferring"]:
+        side_status.text = status_card("&#9679; Inferensi berjalan", "#0ea5e9",
+                                       "Model sedang memproses gambar.")
+        status_div.text = "<span style='color:#0369a1;font-weight:700;'>&#9679; Ready</span>"
+    else:
+        side_status.text = status_card("&#9679; Ready", "#16a34a",
+                                       "Semua fitur tersedia.")
+        status_div.text = "<span style='color:#15803d;font-weight:700;'>&#9679; Ready</span>"
 
     push_live_data()
     if LIVE["epochs"]:
         last = LIVE["epochs"][-1]
         status_div.text += (f" &nbsp; <b>Epoch:</b> {last} "
-                            f"&nbsp; <b>Best mAP@0.5:</b> {LIVE['best_map50']:.3f}")
+                            f"&nbsp; <b>Best mAP@0.5:</b> {pct(LIVE['best_map50'])}")
 
+    update_training_progress()
     log_div.text = render_log()
 
     if VAL["version"] != _UI["val_v"]:
         _UI["val_v"] = VAL["version"]
         val_summary.text = VAL["summary"]
         if VAL["labels"]:
-            cls_src.data = dict(cls=VAL["labels"], precision=VAL["precision"],
-                                recall=VAL["recall"],
-                                map50=VAL["map50"] or [0] * len(VAL["labels"]),
-                                map5095=VAL["map5095"] or [0] * len(VAL["labels"]))
+            cls_src.data = dict(
+                cls=VAL["labels"],
+                precision=[pct(v) for v in VAL["precision"]],
+                recall=[pct(v) for v in VAL["recall"]],
+                map50=[pct(v) for v in (VAL["map50"] or [0] * len(VAL["labels"]))],
+                map5095=[pct(v) for v in (VAL["map5095"] or [0] * len(VAL["labels"]))])
             ds_values.data = dict(labels=VAL["labels"],
                                   map50=VAL["map50"] or [0] * len(VAL["labels"]),
                                   map5095=VAL["map5095"] or [0] * len(VAL["labels"]))
@@ -1382,23 +1869,49 @@ def refresh_ui():
         rows = INFER["rows"]
         det_src.data = dict(
             cls=[r["class"] for r in rows],
-            conf=[round(r["conf"], 3) for r in rows],
+            conf=[pct(r["conf"]) for r in rows],
             size=[r["size"] for r in rows],
-            area=[round(r["area"], 2) for r in rows],
+            area=[f"{r['area']:.1f}%" for r in rows],
             x1=[round(r["x1"]) for r in rows],
             y1=[round(r["y1"]) for r in rows],
             x2=[round(r["x2"]) for r in rows],
             y2=[round(r["y2"]) for r in rows],
         )
 
+        pv = INFER.get("preview") or {}
+        if pv:
+            prep_preview.text = (
+                "<div style='display:flex;gap:12px;flex-wrap:wrap;'>"
+                f"<div><b>Original</b><br>{show_image(pv['orig'], 380)}</div>"
+                f"<div><b>Preprocessed</b><br>{show_image(pv['proc'], 380)}</div>"
+                "</div>"
+                "<div style='margin-top:6px;font-size:12px;color:#555;'>"
+                f"Steps: {', '.join(pv['options']) or 'none'} &middot; "
+                f"preprocessing time {pv['prep_ms']:.0f} ms</div>")
+
         s = INFER["stats"]
         if s:
-            infer_stats.text = (
-                f"<b>Detected:</b> {s.get('total', 0)} object(s) &nbsp;|&nbsp; "
-                f"<b>Avg confidence:</b> {s.get('avg_conf', 0):.2f} &nbsp;|&nbsp; "
-                f"<b>Small/Medium/Large:</b> {s.get('small', 0)} / "
-                f"{s.get('medium', 0)} / {s.get('large', 0)} &nbsp;|&nbsp; "
-                f"<b>Image:</b> {s.get('width', 0)}x{s.get('height', 0)}")
+            total_objs = s.get("total", 0)
+            options = pv.get("options", []) if pv else []
+            infer_note.text = (
+                "<i>Detections computed on the <b>preprocessed</b> image"
+                f" ({len(options)} step(s)).</i>" if INFER.get("preprocessed")
+                else "<i>Detections computed on the <b>raw</b> image. "
+                     "Select preprocessing steps for a comparison.</i>")
+            sum_src.data = dict(metric=[
+                "Preprocessing", "Objects detected", "Average confidence",
+                "Small / medium / large", "Small-object share", "Image size",
+                "Preprocessing time", "Inference time",
+            ], value=[
+                "on (" + ", ".join(options) + ")" if options else "off",
+                str(total_objs),
+                pct(s.get("avg_conf", 0)),
+                f"{s.get('small', 0)} / {s.get('medium', 0)} / {s.get('large', 0)}",
+                pct(s.get("small", 0) / total_objs) if total_objs else "-",
+                f"{s.get('width', 0)} x {s.get('height', 0)}",
+                f"{INFER.get('prep_ms', 0):.0f} ms",
+                f"{INFER.get('time_ms', 0):.0f} ms",
+            ])
 
         tips = INFER["suggestions"]
         if tips:
@@ -1411,102 +1924,563 @@ def refresh_ui():
         det_counts = INFER["det_counts"]
         avg_conf = INFER["avg_conf"]
         ds_counts = INFER["ds_counts"]
+        total_det = sum(det_counts.values())
+        total_ds = sum(ds_counts.values()) or 1
         cmp_src.data = dict(
             cls=classes,
             dataset=[ds_counts.get(c, 0) for c in classes],
+            ds_share=[pct(ds_counts.get(c, 0) / total_ds) for c in classes],
             detected=[det_counts.get(c, 0) for c in classes],
-            avg_conf=[f"{avg_conf.get(c, 0):.2f}" if c in det_counts else "-" for c in classes],
+            det_share=[pct(det_counts.get(c, 0) / total_det) if total_det else "-"
+                       for c in classes],
+            avg_conf=[pct(avg_conf.get(c)) if c in det_counts else "-" for c in classes],
         )
+
+        base = INFER.get("baseline")
+        if base and s:
+            prep_src.data = compare_rows(classes, base, s, rows)
+        else:
+            prep_src.data = {k: [] for k in prep_src.data}
 
     if HIST["dirty"]:
         refresh_history()
         refresh_run_options()
 
+    key = overview_key()
+    if _UI["ov_key"] != key:
+        _UI["ov_key"] = key
+        refresh_overview()
+    refresh_config_summary()
+    refresh_training_result()
+
+
+def update_training_progress():
+    """Progress bar + elapsed time while a training job is running."""
+    if not (STATE["running"] and STATE.get("job") == "train"):
+        return
+    done = len(LIVE["epochs"])
+    target = max(1, int(epochs_sl.value))
+    percent = min(100.0, 100.0 * done / target)
+    elapsed = time.time() - STATE["train_started"] if STATE["train_started"] else 0.0
+    mins, secs = divmod(int(elapsed), 60)
+    train_progress.text = (
+        "<div style='display:flex;justify-content:space-between;font-size:12px;"
+        "color:#475569;margin-bottom:6px;'>"
+        f"<span>Epoch {done} / {target}</span>"
+        f"<span>Best mAP@0.5: <b>{pct(LIVE['best_map50'])}</b></span>"
+        f"<span>Elapsed: {mins:02d}:{secs:02d}</span></div>"
+        "<div style='background:#e2e8f0;border-radius:999px;height:12px;overflow:hidden;'>"
+        f"<div style='height:12px;width:{percent:.1f}%;border-radius:999px;"
+        "background:linear-gradient(90deg,#6366f1,#22d3ee);'></div></div>")
+
 
 curdoc().add_periodic_callback(refresh_ui, 1000)
 
 # ============================================================
-# LAYOUT
+# MODERN UI LAYOUT (sidebar navigation + responsive pages)
 # ============================================================
-config_tab = TabPanel(child=column(
-    row(
-        column(header("Model"), model_select, auto_name, run_name, device_sel,
-               row(workers_sp, seed_sp), header("Runtime (GPU-bound)"),
-               cache_sel, amp_cb, gpu_preset),
-        column(header("Schedule"), epochs_sl, imgsz_sl, batch_sl, patience_sl,
-               header("Optimization"), optimizer_sel, lr0_sp),
-        Spacer(width=18),
-        column(header("Augmentation"), degrees_sl, scale_sl, fliplr_sl,
-               mosaic_sl, mixup_sl),
-        Spacer(width=18),
-        column(header("Run"), start_btn, status_div, header("Console log"), log_div),
-    ),
-), title="Training Config")
+CARD_STYLES = {
+    "background": "#ffffff",
+    "border": "1px solid #e2e8f0",
+    "border-radius": "16px",
+    "padding": "16px 18px",
+    "box-shadow": "0 8px 24px rgba(15, 23, 42, 0.05)",
+    "min-width": "340px",
+    "box-sizing": "border-box",
+}
+PAGE_STYLES = {
+    "background": "#f1f5f9",
+    "padding": "20px 22px 30px 22px",
+    "min-height": "100vh",
+    "box-sizing": "border-box",
+}
+SIDEBAR_STYLES = {
+    "background": "linear-gradient(180deg, #0f172a 0%, #1e293b 100%)",
+    "padding": "22px 16px",
+    "height": "100vh",
+    "position": "sticky",
+    "top": "0",
+    "box-sizing": "border-box",
+    "border-right": "1px solid #1e293b",
+}
 
-results_tab = TabPanel(child=column(
-    row(run_select, split_sel, row(eval_btn, load_btn)),
-    kpi_div,
-    val_summary,
-    row(loss_fig, metrics_fig, sizing_mode="stretch_width"),
-    row(cm_fig, column(header("Confusion matrix (saved)"), img_cm,
-                       header("Normalized"), img_cm_norm)),
-    row(column(header("Per-class metrics"), cls_table),
-        column(header("PR curve"), img_pr),
-        column(header("F1 curve"), img_f1)),
-    bar_fig,
-    sizing_mode="stretch_width",
-), title="Results")
 
-inference_tab = TabPanel(child=column(
-    row(
-        column(header("Model & input"), infer_run, infer_dev, infer_imgsz,
-               infer_conf, infer_iou, upload, infer_btn),
-        Spacer(width=18),
-        column(header("Detection"), infer_img, infer_stats),
-    ),
-    row(column(header("Detections"), det_table, sizing_mode="stretch_width"),
-        column(header("Dataset comparison"), cmp_table)),
-    infer_tips,
-    sizing_mode="stretch_width",
-), title="Model Test")
+def status_card(text: str, color: str, note: str) -> str:
+    return (f"<div style='background:rgba(255,255,255,0.06);border:1px solid "
+            f"rgba(148,163,184,0.25);border-radius:12px;padding:10px 12px;'>"
+            f"<div style='color:{color};font-weight:700;font-size:13px;'>{text}</div>"
+            f"<div style='color:#94a3b8;font-size:11px;margin-top:2px;'>{note}</div></div>")
 
-history_tab = TabPanel(child=column(
-    row(column(header("Runs"), hist_select, row(hist_refresh, hist_compare)),
-        column(header("Run summary"), hist_table, sizing_mode="stretch_width")),
-    row(cmp_map50, cmp_map5095, sizing_mode="stretch_width"),
-    row(cmp_bar, column(header("Dataset composition"), ds_table)),
-    sizing_mode="stretch_width",
-), title="History & Compare")
+
+def page_header(title: str, subtitle: str) -> Div:
+    return Div(sizing_mode="stretch_width", text=(
+        f"<div style='font-size:24px;font-weight:800;color:#0f172a;"
+        f"letter-spacing:-0.5px;'>{title}</div>"
+        f"<div style='font-size:13px;color:#64748b;margin-top:2px;'>{subtitle}</div>"))
+
+
+def card(title: str, *children, note: str = ""):
+    head = (f"<div style='font-size:14px;font-weight:700;color:#0f172a;'>{title}</div>"
+            + (f"<div style='font-size:12px;color:#94a3b8;margin-top:2px;'>{note}</div>"
+               if note else ""))
+    return column(Div(text=head), *children, styles=CARD_STYLES,
+                  sizing_mode="stretch_width")
+
+
+def card_row(*children):
+    """A row of cards that wraps to the next line on narrow screens."""
+    return row(*children, sizing_mode="stretch_width",
+               stylesheets=[":host { flex-wrap: wrap; align-items: flex-start;"
+                            " min-width: 0; max-width: 100%; }"])
+
+
+# ---- Overview page models ------------------------------------------
+ov_cards = Div(sizing_mode="stretch_width")
+# Bokeh wraps Div content in a shrink-to-fit inline-block; force it to fill the card row.
+ov_cards.stylesheets = [":host .bk-clearfix { display: block; width: 100%; }"]
+
+ov_split_src = ColumnDataSource(dict(split=[], images=[], instances=[], classes=[]))
+ov_split_table = DataTable(source=ov_split_src, height=200, reorderable=False, index_position=None,
+                           sizing_mode="stretch_width",
+                           columns=[TableColumn(field="split", title="Split"),
+                                    TableColumn(field="images", title="Images", width=90),
+                                    TableColumn(field="instances", title="Instances", width=100),
+                                    TableColumn(field="classes", title="Classes present", width=160)])
+
+ov_env_src = ColumnDataSource(dict(setting=[], value=[]))
+ov_env_table = DataTable(source=ov_env_src, height=200, reorderable=False, index_position=None,
+                         sizing_mode="stretch_width",
+                         columns=[TableColumn(field="setting", title="Setting", width=140),
+                                  TableColumn(field="value", title="Value", width=180)])
+
+ov_run_src = ColumnDataSource(dict(run=[], epochs=[], best_map50=[], best_map5095=[],
+                                   precision=[], recall=[], train_min=[]))
+ov_run_table = DataTable(source=ov_run_src, height=220, reorderable=False, index_position=None,
+                         sizing_mode="stretch_width",
+                         columns=[TableColumn(field="run", title="Run", width=150),
+                                  TableColumn(field="epochs", title="Epochs", width=55),
+                                  TableColumn(field="best_map50", title="Best mAP@0.5", width=90),
+                                  TableColumn(field="best_map5095", title="Best mAP@0.5:0.95", width=105),
+                                  TableColumn(field="precision", title="Precision", width=75),
+                                  TableColumn(field="recall", title="Recall", width=65),
+                                  TableColumn(field="train_min", title="Train (min)", width=75)])
+
+ov_cls_src = ColumnDataSource(dict(cls=[], train=[], valid=[], test=[], total=[],
+                                   share=[], small_pct=[], avg_area=[]))
+ov_cls_table = DataTable(source=ov_cls_src, height=240, reorderable=False, index_position=None,
+                         sizing_mode="stretch_width", columns=_ds_columns())
+ov_ds_info = Div(text="<i>No dataset labels found.</i>", sizing_mode="stretch_width")
+
+# ---- Training status / result models -------------------------------
+train_progress = Div(text="", sizing_mode="stretch_width")
+train_banner = Div(
+    text=("<div style='background:#f8fafc;border:1px dashed #cbd5e1;border-radius:12px;"
+          "padding:12px 14px;color:#64748b;'>Belum ada hasil training. Jalankan "
+          "training lalu hasilnya otomatis tampil di sini.</div>"),
+    sizing_mode="stretch_width")
+train_result_src = ColumnDataSource(dict(metric=[], value=[]))
+train_result_table = DataTable(source=train_result_src, height=320, reorderable=False, index_position=None,
+                               sizing_mode="stretch_width",
+                               columns=[TableColumn(field="metric", title="Metric", width=170),
+                                        TableColumn(field="value", title="Value", width=190)])
+
+cfg_src = ColumnDataSource(dict(setting=[], value=[]))
+cfg_table = DataTable(source=cfg_src, height=420, reorderable=False, index_position=None,
+                      sizing_mode="stretch_width",
+                      columns=[TableColumn(field="setting", title="Setting", width=150),
+                               TableColumn(field="value", title="Value", width=200)])
+
+side_facts = Div(sizing_mode="stretch_width")
+side_status = Div(sizing_mode="stretch_width",
+                  text=status_card("&#9679; Ready", "#16a34a", "Semua fitur tersedia."))
+
+
+def refresh_side_facts():
+    rows = []
+    try:
+        import torch
+        rows.append(f"PyTorch {torch.__version__}")
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            rows.append(f"{props.name} - {props.total_memory / 1e9:.0f} GB")
+        else:
+            rows.append("GPU tidak tersedia (CPU)")
+    except Exception:  # noqa: BLE001
+        rows.append("PyTorch tidak terdeteksi")
+    rows.append(f"Python {platform.python_version()}")
+    side_facts.text = (
+        "<div style='font-size:10px;color:#64748b;margin:16px 2px 6px 2px;"
+        "letter-spacing:1.5px;'>ENVIRONMENT</div>"
+        + "".join(f"<div style='font-size:12px;color:#cbd5e1;margin:2px 2px;'>"
+                  f"{html.escape(r)}</div>" for r in rows))
+
+
+def _stat_card(label: str, value: str, sub: str, accent: str) -> str:
+    return (
+        "<div style='background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;"
+        "padding:14px 16px;box-shadow:0 8px 24px rgba(15,23,42,0.05);'>"
+        f"<div style='font-size:11px;letter-spacing:1px;color:#94a3b8;"
+        f"text-transform:uppercase;'>{label}</div>"
+        f"<div style='font-size:26px;font-weight:800;color:{accent};line-height:1.2;"
+        f"margin-top:4px;'>{value}</div>"
+        f"<div style='font-size:12px;color:#64748b;margin-top:2px;'>{sub}</div></div>")
+
+
+def refresh_overview():
+    ds = dataset_stats()
+    names, counts = ds["names"], ds["counts"]
+    images = ds.get("images", {})
+    total_img = sum(images.values())
+    total_inst = sum(counts.values()) or 1
+    runs = [r for r in (run_row(x) for x in list_runs()) if r]
+    best = max((r["best_map50"] for r in runs), default=0.0)
+    last = runs[-1]["run"] if runs else "-"
+
+    ov_cards.text = (
+        "<div style='display:grid;width:100%;min-width:100%;box-sizing:border-box;"
+        "grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;'>"
+        + _stat_card("Images", str(total_img), "train + valid + test", "#4f46e5")
+        + _stat_card("Instances", str(total_inst), f"{len(names)} defect classes", "#0ea5e9")
+        + _stat_card("Classes", str(len(names)), ", ".join(names) or "-", "#14b8a6")
+        + _stat_card("Runs", str(len(runs)), f"latest: {last}", "#f59e0b")
+        + _stat_card("Best mAP@0.5", pct(best), "across all runs", "#e11d48")
+        + "</div>")
+
+    split_rows = []
+    for split in ("train", "valid", "test"):
+        present = sum(1 for n in names if ds["splits"][split].get(n, 0))
+        split_rows.append((split, images.get(split, 0),
+                           sum(ds["splits"][split].values()), present))
+    ov_split_src.data = dict(
+        split=[s.title() for s, _, _, _ in split_rows],
+        images=[i for _, i, _, _ in split_rows],
+        instances=[n for _, _, n, _ in split_rows],
+        classes=[f"{c}/{len(names)}" for *_, c in split_rows])
+
+    env = [("Python", platform.python_version())]
+    try:
+        import torch
+        env.append(("PyTorch", torch.__version__))
+        env.append(("CUDA build", str(torch.version.cuda)))
+        env.append(("CUDA available", "yes" if torch.cuda.is_available() else "no"))
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            env.append(("GPU", props.name))
+            env.append(("VRAM", f"{props.total_memory / 1e9:.1f} GB"))
+    except Exception as exc:  # noqa: BLE001
+        env.append(("PyTorch", f"not importable ({exc})"))
+    for module in ("ultralytics", "bokeh", "pandas", "opencv-python"):
+        try:
+            env.append((module, metadata.version(module)))
+        except Exception:  # noqa: BLE001
+            pass
+    ov_env_src.data = dict(setting=[k for k, _ in env],
+                           value=[str(v) for _, v in env])
+
+    ov_run_src.data = dict(
+        run=[r["run"] for r in runs],
+        epochs=[r["epochs"] for r in runs],
+        best_map50=[pct(r["best_map50"]) for r in runs],
+        best_map5095=[pct(r["best_map5095"]) for r in runs],
+        precision=[pct(r["precision"]) for r in runs],
+        recall=[pct(r["recall"]) for r in runs],
+        train_min=[round(r["train_min"]) for r in runs])
+
+    small_pct, avg_area = [], []
+    for name in names:
+        boxes = ds["sizes"].get(name, {})
+        n_boxes = sum(boxes.values())
+        small_pct.append(pct(boxes.get("small", 0) / n_boxes) if n_boxes else "-")
+        areas = ds["areas"].get(name, [])
+        avg_area.append(pct(float(np.mean(areas))) if areas else "-")
+    ov_cls_src.data = dict(
+        cls=names,
+        train=[ds["splits"]["train"].get(n, 0) for n in names],
+        valid=[ds["splits"]["valid"].get(n, 0) for n in names],
+        test=[ds["splits"]["test"].get(n, 0) for n in names],
+        total=[counts.get(n, 0) for n in names],
+        share=[pct(counts.get(n, 0) / total_inst) for n in names],
+        small_pct=small_pct,
+        avg_area=avg_area)
+    ov_ds_info.text = (
+        f"<b>Dataset:</b> {total_img} images, {sum(counts.values())} instances. "
+        f"Valid: {images.get('valid', 0)} images &middot; test: "
+        f"{images.get('test', 0)} images.")
+
+
+def overview_key():
+    ds = dataset_stats()
+    stamps = []
+    for run in list_runs():
+        path = RUNS_DIR / run / "results.csv"
+        try:
+            stamps.append((run, path.stat().st_mtime))
+        except OSError:
+            stamps.append((run, 0.0))
+    return (ds["key"], tuple(stamps), STATE["running"], STATE["inferring"])
+
+
+def config_rows():
+    cfg = collect_config()
+    device = "GPU 0" if cfg["device"] == "0" else "CPU"
+    return [
+        ("Model", cfg["model"]), ("Run name", cfg["name"]), ("Device", device),
+        ("Epochs", cfg["epochs"]), ("Image size", cfg["imgsz"]),
+        ("Batch size", cfg["batch"]), ("Early stopping", cfg["patience"] or "off"),
+        ("Optimizer", cfg["optimizer"]), ("Learning rate (lr0)", cfg["lr0"]),
+        ("Data workers", cfg["workers"]), ("Seed", cfg["seed"]),
+        ("Dataset cache", cfg["cache"] or "none"),
+        ("AMP", "on" if cfg["amp"] else "off"),
+        ("Rotation", f"{cfg['degrees']} deg"), ("Scale", f"+-{cfg['scale']}"),
+        ("Horizontal flip", cfg["fliplr"]), ("Mosaic", cfg["mosaic"]),
+        ("MixUp", cfg["mixup"]),
+    ]
+
+
+def refresh_config_summary():
+    rows = config_rows()
+    key = tuple(rows)
+    if _UI["cfg_key"] == key:
+        return
+    _UI["cfg_key"] = key
+    cfg_src.data = dict(setting=[k for k, _ in rows],
+                        value=[str(v) for _, v in rows])
+
+
+def refresh_training_result():
+    if STATE["train_done_v"] == _UI["train_v"]:
+        return
+    _UI["train_v"] = STATE["train_done_v"]
+    name = STATE.get("train_name") or run_select.value
+    error = STATE.get("train_error") or ""
+
+    if error:
+        train_progress.text = (
+            "<div style='background:#fef2f2;border-radius:999px;height:12px;"
+            "overflow:hidden;'><div style='height:12px;width:100%;"
+            "background:#ef4444;'></div></div>")
+        train_banner.text = (
+            "<div style='background:#fef2f2;border:1px solid #fecaca;border-radius:12px;"
+            "padding:12px 14px;color:#b91c1c;'><b>Training gagal.</b> "
+            f"{html.escape(error)}</div>")
+        train_result_src.data = dict(metric=["Status", "Run name", "Error"],
+                                     value=["Failed", name, error])
+    else:
+        train_progress.text = (
+            "<div style='background:#e2e8f0;border-radius:999px;height:12px;"
+            "overflow:hidden;'><div style='height:12px;width:100%;"
+            "background:linear-gradient(90deg,#22c55e,#14b8a6);'></div></div>")
+        rows = training_result_rows(name)
+        train_result_src.data = dict(metric=[k for k, _ in rows],
+                                     value=[str(v) for _, v in rows])
+        best = next((v for k, v in rows if k == "Best mAP@0.5"), "-")
+        train_banner.text = (
+            "<div style='background:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;"
+            "padding:12px 14px;color:#047857;'><b>Training selesai.</b> Run "
+            f"<b>{html.escape(name)}</b> selesai dengan best mAP@0.5 <b>{best}</b>. "
+            "Grafik hasil sudah dimuat otomatis di halaman Results.</div>")
+        HIST["dirty"] = True
+        refresh_run_options()
+        if name in list_runs():
+            run_select.value = name
+            infer_run.value = name
+            load_run_results()
+    refresh_side_facts()
+
+
+# ---- Sidebar + page switching --------------------------------------
+def show_page(key: str):
+    for name, page in PAGES.items():
+        page.visible = name == key
+    for name, btn in NAV_BUTTONS.items():
+        btn.button_type = "primary" if name == key else "default"
+    _UI["page"] = key
+
+
+NAV_STYLESHEETS = ["""
+:host .bk-btn {
+  background: rgba(148, 163, 184, 0.08);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  justify-content: flex-start;
+  padding: 8px 12px;
+  font-weight: 600;
+}
+:host .bk-btn:hover { background: rgba(148, 163, 184, 0.2); }
+:host .bk-btn-primary {
+  background: linear-gradient(90deg, #4f46e5, #6366f1);
+  border-color: #6366f1;
+  color: #ffffff;
+}
+:host .bk-btn-primary:hover { background: linear-gradient(90deg, #4338ca, #4f46e5); }
+"""]
+
+
+def _nav_button(key: str, label: str) -> Button:
+    btn = Button(label=label, button_type="default", sizing_mode="stretch_width",
+                 styles={"border-radius": "10px", "font-weight": "600"},
+                 stylesheets=NAV_STYLESHEETS)
+    btn.on_click(lambda event, k=key: show_page(k))
+    return btn
+
+
+NAV_BUTTONS = {
+    "overview": _nav_button("overview", "Overview"),
+    "training": _nav_button("training", "Training"),
+    "results": _nav_button("results", "Results"),
+    "model_test": _nav_button("model_test", "Model Test"),
+    "history": _nav_button("history", "History & Compare"),
+    "roadmap": _nav_button("roadmap", "Roadmap"),
+}
+
+brand = Div(sizing_mode="stretch_width", text=(
+    "<div style='font-size:11px;letter-spacing:2px;color:#818cf8;font-weight:700;'>"
+    "HOME INSPECTOR</div>"
+    "<div style='font-size:22px;font-weight:800;color:#f8fafc;line-height:1.2;"
+    "margin-top:4px;'>YOLO26</div>"
+    "<div style='font-size:11px;color:#94a3b8;margin-top:2px;'>"
+    "Defect detection dashboard</div>"))
+
+sidebar = column(
+    brand,
+    Div(text="<div style='font-size:10px;letter-spacing:1.5px;color:#64748b;"
+             "margin:18px 2px 6px 2px;'>NAVIGATION</div>",
+        sizing_mode="stretch_width"),
+    *NAV_BUTTONS.values(),
+    Spacer(height=16),
+    side_status,
+    side_facts,
+    width=248, styles=SIDEBAR_STYLES)
+
+# ---- Pages ---------------------------------------------------------
+overview_page = column(
+    page_header("Overview",
+                "Ringkasan dataset, environment, dan hasil training terakhir."),
+    ov_cards,
+    card_row(card("Dataset per split", ov_split_table),
+             card("Environment", ov_env_table)),
+    card("Run history", ov_run_table,
+         note="Semua run di runs/detect, nilai dalam persen."),
+    card("Class dataset table", ov_ds_info, ov_cls_table,
+         note="Sebaran instance per kelas dan split, plus porsi box kecil."),
+    sizing_mode="stretch_width")
+
+training_page = column(
+    page_header("Training",
+                "Konfigurasi training dan hasilnya. Fitur lain dikunci otomatis "
+                "selama training berjalan."),
+    card_row(card("Model", model_select, auto_name, run_name, device_sel,
+                  row(workers_sp, seed_sp)),
+             card("Schedule", epochs_sl, imgsz_sl, batch_sl, patience_sl)),
+    card_row(card("Runtime (GPU-bound)", cache_sel, amp_cb, gpu_preset),
+             card("Optimization", optimizer_sel, lr0_sp)),
+    card_row(card("Augmentation", degrees_sl, scale_sl, fliplr_sl, mosaic_sl,
+                  mixup_sl),
+             card("Configuration summary", cfg_table)),
+    card("Run", card_row(start_btn, status_div), train_progress,
+         note="Tombol start dan konfigurasi dinonaktifkan selama training."),
+    card("Training result", train_banner, train_result_table),
+    card("Console log", log_div),
+    sizing_mode="stretch_width")
+
+results_page = column(
+    page_header("Results", "Kurva training, metrik evaluasi, dan confusion matrix."),
+    card("Model & evaluation",
+         card_row(run_select, split_sel, eval_btn, load_btn)),
+    card("Run metrics", kpi_table, val_summary),
+    card_row(card("Training losses", loss_fig),
+             card("Detection metrics", metrics_fig)),
+    card("Confusion matrix",
+         card_row(cm_fig,
+                  column(header("Saved"), img_cm),
+                  column(header("Normalized"), img_cm_norm))),
+    card_row(card("Per-class metrics", cls_table),
+             card("PR curve", img_pr)),
+    card_row(card("F1 curve", img_f1), card("Per-class mAP", bar_fig)),
+    sizing_mode="stretch_width")
+
+model_test_page = column(
+    page_header("Model Test",
+                "Uji gambar dengan preprocessing opsional dan lihat saran dataset."),
+    card_row(card("Model & input", infer_run, infer_dev, infer_imgsz, infer_conf,
+                  infer_iou, upload, infer_btn),
+             card("Detection", infer_img),
+             card("Run summary", sum_table, infer_note)),
+    card_row(card("Preprocessing steps (select any)", prep_preset, prep_opts,
+                  row(prep_gamma, prep_bright), row(prep_contrast, prep_kernel),
+                  prep_sharpen, preview_btn),
+             card("Before / after preprocessing", prep_preview)),
+    card("Detections (percentages)", det_table),
+    card_row(card("Raw vs preprocessed (table)", prep_table),
+             card("Dataset comparison (percentages)", cmp_table)),
+    card("Class dataset table", ds_info_mt, ds_table_mt),
+    card("Dataset suggestions", infer_tips),
+    sizing_mode="stretch_width")
+
+history_page = column(
+    page_header("History & Compare",
+                "Bandingkan run lama dan lihat komposisi dataset."),
+    card_row(card("Runs", hist_select, card_row(hist_refresh, hist_compare)),
+             card("Run summary (percentages)", hist_table)),
+    card_row(card("mAP@0.5 comparison", cmp_map50),
+             card("mAP@0.5:0.95 comparison", cmp_map5095)),
+    card_row(card("Best mAP@0.5 per run", cmp_bar),
+             card("Class dataset table", ds_info, ds_table)),
+    sizing_mode="stretch_width")
 
 _phase_columns = []
 for _phase in ROADMAP:
     _hint_items = "".join(
         f"<li style='margin-bottom:4px;'><b>{html.escape(title)}:</b> "
         f"{html.escape(hint)}</li>" for _, title, hint in _phase["items"])
-    _phase_columns.append(column(
-        Div(text=f"<h3 style='margin:4px 0 2px 0;color:#2c3e50;'>{_phase['phase']}</h3>"
-                 f"<div style='font-size:12px;color:#7f8c8d;margin-bottom:4px;'>"
+    _phase_columns.append(card(
+        _phase["phase"],
+        Div(text=f"<div style='font-size:12px;color:#7f8c8d;margin-bottom:4px;'>"
                  f"{html.escape(_phase['goal'])}</div>"),
         _roadmap_groups[_phase["phase"]],
         Div(text=f"<div style='font-size:12px;color:#555;'><b>What to document</b>"
-                 f"<ul style='padding-left:18px;margin:4px 0;'>{_hint_items}</ul></div>"),
-        width=500,
-    ))
+                 f"<ul style='padding-left:18px;margin:4px 0;'>{_hint_items}</ul></div>")))
 
 _roadmap_rows = []
 for _i in range(0, len(_phase_columns), 2):
-    _pair = _phase_columns[_i:_i + 2]
-    _roadmap_rows.append(row(*_pair, sizing_mode="stretch_width"))
+    _roadmap_rows.append(card_row(*_phase_columns[_i:_i + 2]))
 
-roadmap_tab = TabPanel(child=column(
-    row(roadmap_progress, sizing_mode="stretch_width"),
-    row(roadmap_export, roadmap_refresh, roadmap_reset),
-    roadmap_snapshot,
-    Div(text="<hr style='border:none;border-top:1px solid #ecf0f1;margin:10px 0;'>"),
+roadmap_page = column(
+    page_header("Roadmap",
+                "Checklist dokumentasi dengan progres tersimpan dan snapshot proyek."),
+    card("Progress", roadmap_progress,
+         card_row(roadmap_export, roadmap_refresh, roadmap_reset)),
+    card("Current project snapshot", roadmap_snapshot),
     *_roadmap_rows,
-    sizing_mode="stretch_width",
-), title="Roadmap")
+    sizing_mode="stretch_width")
 
-curdoc().add_root(Tabs(tabs=[config_tab, results_tab, inference_tab, history_tab,
-                             roadmap_tab]))
+PAGES = {
+    "overview": overview_page,
+    "training": training_page,
+    "results": results_page,
+    "model_test": model_test_page,
+    "history": history_page,
+    "roadmap": roadmap_page,
+}
+
+# Everything that must be disabled while a training/evaluation/inference job runs.
+ALL_LOCKABLE = TRAIN_CONTROLS + [
+    upload, infer_btn, preview_btn, eval_btn, load_btn, run_select, split_sel,
+    infer_run, infer_dev, infer_imgsz, infer_conf, infer_iou, hist_refresh,
+    hist_compare, hist_select, prep_preset, prep_opts, prep_gamma, prep_bright,
+    prep_contrast, prep_kernel, prep_sharpen,
+]
+
+main_area = column(
+    overview_page, training_page, results_page, model_test_page,
+    history_page, roadmap_page,
+    sizing_mode="stretch_width", styles=PAGE_STYLES)
+
+show_page("overview")
+refresh_side_facts()
+refresh_overview()
+refresh_config_summary()
+
+curdoc().add_root(row(sidebar, main_area, sizing_mode="stretch_width"))
 curdoc().title = "Home Inspector - YOLO26 Dashboard"
