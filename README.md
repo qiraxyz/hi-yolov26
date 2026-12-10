@@ -213,14 +213,14 @@ Hasil training tersimpan di `runs/detect/home-inspector-yolo26/`:
 ### 2. Dashboard (`dashboard.py`)
 
 ```powershell
-python -m bokeh serve dashboard.py --show
+python -m bokeh serve dashboard.py --show --session-token-expiration 86400
 ```
 
 Buka `http://localhost:5006/dashboard`. Ada 5 tab:
 
 | Tab | Isi |
 |---|---|
-| **Training Config** | Pilih model (`yolo26n`–`yolo26x`), epoch, imgsz, batch, device, optimizer, LR, augmentasi, cache, AMP. Tombol **Apply GPU-bound preset** menyetel batch 16, imgsz 640, workers 2, cache none, AMP on. Nama run otomatis `<model>-<epochs>ep`. Log training tampil real-time dan kontrol terkunci saat job berjalan. |
+| **Training Config** | Pilih **folder dataset** (dropdown berisi `dataset/` + folder balanced/temporary, atau ketik path custom; tombol **Scan & cek dataset** menampilkan status balance), model (`yolo26n`–`yolo26x`), epoch, imgsz, batch, device, optimizer, LR, augmentasi, cache, AMP. Tombol **Apply GPU-bound preset** menyetel batch 16, imgsz 640, workers 2, cache none, AMP on. Nama run otomatis `<model>-<epochs>ep`. Log training tampil real-time dan kontrol terkunci saat job berjalan. |
 | **Results** | Kurva loss (`box`, `cls`, `l1`) dan metrik (mAP@0.5, mAP@0.5:0.95, precision, recall) per epoch; KPI run; tabel metrik per kelas; confusion matrix (heatmap interaktif + gambar raw/normalized); kurva PR & F1; tombol **Run evaluation** untuk split `valid` atau `test`. |
 | **Model Test** | Upload gambar → **Run detection**. Menampilkan gambar beranotasi, tabel deteksi (class, confidence, ukuran, area, koordinat), statistik (jumlah objek, rata-rata confidence, kecil/sedang/besar), perbandingan instance dataset vs deteksi, dan saran perbaikan dataset. |
 | **History & Compare** | Tabel semua run (epochs, best mAP, precision, recall, durasi). Pilih beberapa run → **Compare selected** untuk overlay kurva mAP@0.5 / mAP@0.5:0.95 dan bar chart best mAP. Juga menampilkan komposisi dataset. |
@@ -261,6 +261,31 @@ Catatan:
   bersamaan di GPU yang sama.
 - File sementara hasil demo disimpan di `temp_uploads/gradio/` (tidak di-commit,
   dibersihkan otomatis setelah 12 jam).
+
+### 4. Auto Balance Dataset (`balance_dataset.py`)
+
+Membuat dataset baru yang **seimbang per class** dengan augmentasi (bbox-aware:
+flip, rotasi, brightness/contrast, HSV, blur, noise, gamma). Folder sumber tidak
+pernah ditimpa.
+
+- Mode **Auto**: setiap class minoritas di tiap split (`train`/`valid`/`test`)
+  ditambah otomatis sampai jumlah instance-nya sama dengan class terbanyak di
+  split tersebut. Contoh: `crack=199, hole=62, leak=214, mold=167` → semua
+  menjadi `214` (train).
+- Mode **Custom**: tentukan jumlah target per split.
+- Output bisa ke folder **child** (`dataset_balanced/`) atau **temporary**
+  (`temp_uploads/balanced_datasets/`), lengkap dengan `data.yaml` dan
+  `balance_report.txt`.
+
+Dari Gradio: buka tab **Auto Balance Dataset** → pilih split → **Jalankan Auto
+Balance**. Atau lewat CLI:
+
+```powershell
+python balance_dataset.py --source dataset --mode child --out dataset_balanced --splits train,valid,test --target auto
+```
+
+Status `BALANCED`/`IMBALANCED`, jumlah before/target/after, dan jumlah instance
+yang ditambahkan per class ditampilkan di UI (preview dan tabel hasil).
 
 ---
 
@@ -332,6 +357,7 @@ checklist dokumentasi dan saran dataset di tab Model Test.
 | Training jalan di CPU | `device` masih `cpu` atau PyTorch yang terpasang versi CPU. Pasang ulang dari index `cu128` dan cek `torch.cuda.is_available()`. |
 | `RuntimeError` multiprocessing di Windows | Script standalone harus memakai `if __name__ == "__main__":`; `bokeh serve` dan `python -c` sudah aman. |
 | Dashboard error `unexpected attribute 'value' to Checkbox` | Bokeh 3.x memakai `active` untuk Checkbox. |
+| `UnknownReferenceError: can't resolve reference` / `Token is expired` di dashboard | Tab browser lama masih terhubung ke sesi server sebelumnya. Tutup semua tab dashboard lama, hentikan server, lalu jalankan ulang dengan `--session-token-expiration 86400` dan buka satu tab baru. |
 | Run baru tidak muncul di History | Klik **Refresh runs** (daftar juga diperbarui otomatis setelah training selesai). |
 | Grafik evaluasi tidak ada | Jalankan **Run evaluation** dulu; grafik disimpan di `eval-<split>/`, bukan di root run. |
 | mAP sangat kecil setelah 1 epoch | Normal. Pipeline bisa diuji dengan 1–10 epoch, akurasi butuh puluhan–ratusan epoch. |

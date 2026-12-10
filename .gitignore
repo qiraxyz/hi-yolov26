@@ -32,6 +32,9 @@ dataset/*
 example/
 dataset.zip
 *.zip
+# Auto-balance output folders (generated locally, can be large)
+dataset_balanced*/
+*_balanced/
 
 # ============================================================
 #  Training outputs, weights and exported models

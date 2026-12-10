@@ -26,6 +26,8 @@ import gradio as gr
 import numpy as np
 import yaml
 
+from balance_dataset import balance_dataset, count_instances, format_report, load_yaml_names
+
 BASE_DIR = Path(__file__).resolve().parent
 RUNS_DIR = BASE_DIR / "runs" / "detect"
 DATA_YAML = BASE_DIR / "dataset" / "data.yaml"
@@ -462,6 +464,129 @@ def process_video(video, run, conf, iou, imgsz, progress=gr.Progress()):
 
 
 # ------------------------------------------------------------
+# Auto-balance dataset
+# ------------------------------------------------------------
+def _parse_target(mode: str, custom_value):
+    if mode == "Auto (samakan ke max kelas)":
+        return "auto"
+    # custom number
+    try:
+        v = int(float(custom_value))
+    except (TypeError, ValueError):
+        return "auto"
+    return max(0, v)
+
+
+def run_auto_balance(source_dir, output_mode_label, output_name,
+                     do_train, do_valid, do_test,
+                     train_mode, train_custom,
+                     valid_mode, valid_custom,
+                     test_mode, test_custom,
+                     seed, max_mult):
+    src = Path(source_dir).expanduser()
+    if not src.is_absolute():
+        src = (BASE_DIR / src).resolve()
+    if not src.exists():
+        raise gr.Error(f"Folder dataset tidak ditemukan: {src}")
+
+    splits = []
+    if do_train:
+        splits.append("train")
+    if do_valid:
+        splits.append("valid")
+    if do_test:
+        splits.append("test")
+    if not splits:
+        raise gr.Error("Pilih minimal satu split (train/valid/test).")
+
+    output_mode = "temporary" if "Temporary" in str(output_mode_label) else "child"
+
+    split_targets = {}
+    if "train" in splits:
+        split_targets["train"] = _parse_target(train_mode, train_custom)
+    if "valid" in splits:
+        split_targets["valid"] = _parse_target(valid_mode, valid_custom)
+    if "test" in splits:
+        split_targets["test"] = _parse_target(test_mode, test_custom)
+
+    try:
+        report = balance_dataset(
+            source_dir=src,
+            output_mode=output_mode,
+            output_name=(output_name or "").strip() or None,
+            splits=splits,
+            split_targets=split_targets,
+            seed=int(seed),
+            max_multiplier=int(max_mult),
+            base_dir=BASE_DIR,
+        )
+    except Exception as e:
+        raise gr.Error(f"Gagal balance dataset: {e}") from e
+
+    # Build summary table rows
+    rows = []
+    for split, res in report.get("splits", {}).items():
+        status = res.get("status", "-")
+        for n in report["names"]:
+            b = res.get("before", {}).get(n, 0)
+            t = res.get("target", {}).get(n, 0)
+            a = res.get("after", {}).get(n, 0)
+            g = res.get("generated_instances", {}).get(n, 0)
+            rows.append([split, n, b, t, a, g, status])
+
+    text = format_report(report)
+    return text, rows, str(report["output"])
+
+
+def preview_dataset_counts(source_dir):
+    src = Path(source_dir).expanduser()
+    if not src.is_absolute():
+        src = (BASE_DIR / src).resolve()
+    if not src.exists():
+        raise gr.Error(f"Folder dataset tidak ditemukan: {src}")
+    data_yaml = src / "data.yaml"
+    names = load_yaml_names(data_yaml) if data_yaml.exists() else []
+    if not names:
+        # infer
+        found = set()
+        for split in ["train", "valid", "test"]:
+            ld = src / split / "labels"
+            if ld.exists():
+                for t in ld.glob("*.txt"):
+                    for line in t.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        parts = line.split()
+                        if len(parts) == 5:
+                            try:
+                                found.add(int(float(parts[0])))
+                            except ValueError:
+                                pass
+        names = [f"class_{i}" for i in range(max(found) + 1)] if found else []
+    rows = []
+    summary_lines = []
+    for split in ["train", "valid", "test"]:
+        ld = src / split / "labels"
+        id_ = src / split / "images"
+        if not ld.exists():
+            continue
+        counts = count_instances(ld, names) if names else {}
+        img_count = len([p for p in id_.glob("*") if p.is_file()]) if id_.exists() else 0
+        total = sum(counts.values())
+        vals = list(counts.values())
+        mn, mx = (min(vals), max(vals)) if vals else (0, 0)
+        balanced = (mn == mx) and total > 0
+        status = "BALANCED" if balanced else ("NO DATA" if total == 0 else "IMBALANCED")
+        ratio = (mn / mx) if mx else 0
+        summary_lines.append(
+            f"**{split}**: images={img_count} | instances={total} | status={status} | min/max={mn}/{mx} | ratio={ratio:.2f} | per-class={counts}"
+        )
+        for n in names:
+            rows.append([split, n, counts.get(n, 0), total, status])
+    if not rows:
+        return [["-", "(tidak ada data)", 0, 0, "NO DATA"]], "Tidak ada data ditemukan."
+    return rows, "\n\n".join(summary_lines)
+
+
+# ------------------------------------------------------------
 # UI
 # ------------------------------------------------------------
 CSS = """
@@ -583,6 +708,98 @@ def build_ui() -> gr.Blocks:
                     process_video,
                     inputs=[video_in, run_dd, v_conf, v_iou, v_imgsz],
                     outputs=[video_out, video_stats, class_table],
+                )
+
+            # ---------------- auto balance ----------------
+            with gr.Tab("Auto Balance Dataset"):
+                gr.Markdown(
+                    "Buat dataset **balanced** (setara per kelas) dengan augmentasi otomatis. "
+                    "Folder sumber **tidak ditimpa** — hasil disimpan ke folder baru (dataset-child) "
+                    "atau folder temporary.\n\n"
+                    "**Mode Auto:** setiap class minoritas di tiap split (train/valid/test) "
+                    "digenerate ulang dengan augmentasi sampai jumlah instance-nya sama dengan "
+                    "class terbanyak di split itu. Contoh: class A punya 400 instance, maka "
+                    "class B/C/D yang lebih sedikit akan ditambah sampai semuanya 400."
+                )
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        src_dir_in = gr.Textbox(
+                            label="Folder dataset sumber",
+                            value=str(BASE_DIR / "dataset"),
+                            placeholder="contoh: dataset",
+                        )
+                        output_mode_in = gr.Radio(
+                            choices=["Child folder (baru, tidak timpa sumber)", "Temporary (temp_uploads)"],
+                            value="Child folder (baru, tidak timpa sumber)",
+                            label="Mode output",
+                        )
+                        output_name_in = gr.Textbox(
+                            label="Nama folder output (opsional)",
+                            value="dataset_balanced",
+                            placeholder="kosong = otomatis (<sumber>_balanced)",
+                        )
+                        gr.Markdown("**Split yang di-balance:**")
+                        do_train = gr.Checkbox(value=True, label="Train")
+                        do_valid = gr.Checkbox(value=True, label="Valid")
+                        do_test = gr.Checkbox(value=True, label="Test")
+
+                        gr.Markdown("**Target per split** (Auto = class minoritas disamakan ke jumlah class terbesar di split itu):")
+                        with gr.Row():
+                            train_mode = gr.Dropdown(
+                                ["Auto (samakan ke max kelas)", "Custom (jumlah target)"],
+                                value="Auto (samakan ke max kelas)", label="Train target")
+                            train_custom = gr.Number(value=0, label="Train custom", precision=0)
+                        with gr.Row():
+                            valid_mode = gr.Dropdown(
+                                ["Auto (samakan ke max kelas)", "Custom (jumlah target)"],
+                                value="Auto (samakan ke max kelas)", label="Valid target")
+                            valid_custom = gr.Number(value=0, label="Valid custom", precision=0)
+                        with gr.Row():
+                            test_mode = gr.Dropdown(
+                                ["Auto (samakan ke max kelas)", "Custom (jumlah target)"],
+                                value="Auto (samakan ke max kelas)", label="Test target")
+                            test_custom = gr.Number(value=0, label="Test custom", precision=0)
+
+                        with gr.Row():
+                            seed_in = gr.Number(value=42, label="Seed", precision=0)
+                            max_mult_in = gr.Number(value=0, label="Max multiplier (0 = tanpa batas)", precision=0)
+
+                        with gr.Row():
+                            preview_btn = gr.Button("Lihat distribusi data")
+                            balance_btn = gr.Button("Jalankan Auto Balance", variant="primary")
+
+                    with gr.Column(scale=1):
+                        out_path_tb = gr.Textbox(label="Folder output hasil", interactive=False)
+                        report_out = gr.Textbox(label="Laporan", lines=18, interactive=False)
+
+                preview_summary = gr.Markdown("Klik **Lihat distribusi data** untuk melihat total per class dan status balance.")
+                preview_table = gr.Dataframe(
+                    headers=["Split", "Kelas", "Jumlah instance", "Total split", "Status"],
+                    datatype=["str", "str", "number", "number", "str"],
+                    label="Distribusi saat ini (preview)",
+                    interactive=False, wrap=True,
+                )
+                result_table = gr.Dataframe(
+                    headers=["Split", "Kelas", "Before", "Target", "After", "Added (instances)", "Status"],
+                    datatype=["str", "str", "number", "number", "number", "number", "str"],
+                    label="Hasil balancing",
+                    interactive=False, wrap=True,
+                )
+
+                preview_btn.click(
+                    preview_dataset_counts,
+                    inputs=[src_dir_in],
+                    outputs=[preview_table, preview_summary],
+                )
+                balance_btn.click(
+                    run_auto_balance,
+                    inputs=[src_dir_in, output_mode_in, output_name_in,
+                            do_train, do_valid, do_test,
+                            train_mode, train_custom,
+                            valid_mode, valid_custom,
+                            test_mode, test_custom,
+                            seed_in, max_mult_in],
+                    outputs=[report_out, result_table, out_path_tb],
                 )
 
         gr.Markdown("Home Inspector &middot; YOLO26 + Ultralytics &middot; demo lokal",

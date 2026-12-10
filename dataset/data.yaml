@@ -1,4 +1,4 @@
-path: "C:/Users/ariqa/Documents/matkul/smster 5/pengolahan citra/project/home-inspector-model/dataset"
+path: "C:/Users/moham/Documents/BSI/SEMESTER 5/CITRA/hi-yolov26/dataset"
 train: train/images
 val: valid/images
 test: test/images

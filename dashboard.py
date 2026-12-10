@@ -36,9 +36,10 @@ import pandas as pd
 import yaml
 from bokeh.io import curdoc
 from bokeh.layouts import column, row
-from bokeh.models import (Button, Checkbox, CheckboxGroup, ColumnDataSource, DataTable,
-                          Div, FactorRange, FileInput, LinearColorMapper, MultiSelect,
-                          Select, Slider, Spacer, Spinner, TableColumn, TextInput)
+from bokeh.models import (AutocompleteInput, Button, Checkbox, CheckboxGroup,
+                          ColumnDataSource, DataTable, Div, FactorRange, FileInput,
+                          LinearColorMapper, MultiSelect, Select, Slider, Spacer,
+                          Spinner, TableColumn, TextInput)
 from bokeh.palettes import Category10, Viridis256
 from bokeh.plotting import figure
 from bokeh.transform import dodge
@@ -48,6 +49,7 @@ from bokeh.transform import dodge
 # ------------------------------------------------------------
 BASE_DIR    = Path(__file__).resolve().parent
 DATA_YAML   = BASE_DIR / "dataset" / "data.yaml"
+ACTIVE_DATA_YAML = DATA_YAML          # dataset selected in the Training tab
 RUNS_DIR    = BASE_DIR / "runs" / "detect"
 UPLOAD_DIR  = BASE_DIR / "temp_uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -115,13 +117,114 @@ def find_metric(metrics, *needles, exclude=None):
 
 def class_names():
     try:
-        data = yaml.safe_load(DATA_YAML.read_text(encoding="utf-8"))
+        data = yaml.safe_load(ACTIVE_DATA_YAML.read_text(encoding="utf-8"))
         names = data.get("names", [])
         if isinstance(names, dict):
             names = [names[i] for i in sorted(names)]
         return list(names)
     except Exception:
         return []
+
+
+def resolve_dataset_yaml(value) -> Path:
+    """Accept a dataset folder or a data.yaml path; return the YAML path."""
+    raw = str(value or "").strip().strip('"').strip("'")
+    if not raw:
+        return DATA_YAML
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (BASE_DIR / path).resolve()
+    if path.is_dir():
+        for name in ("data.yaml", "data.yml"):
+            candidate = path / name
+            if candidate.exists():
+                return candidate
+        return path / "data.yaml"
+    return path
+
+
+def discover_datasets() -> list[str]:
+    """Folders that contain a data.yaml, including balanced child folders."""
+    found: set[str] = set()
+
+    def add(folder: Path) -> None:
+        folder = folder.resolve()
+        if (folder / "data.yaml").exists() or (folder / "data.yml").exists():
+            found.add(str(folder))
+
+    add(BASE_DIR / "dataset")
+    for pattern in ("*/data.yaml", "*/data.yml",
+                    "temp_uploads/balanced_datasets/*/data.yaml",
+                    "temp_uploads/balanced_datasets/*/data.yml",
+                    "temp_uploads/*/data.yaml", "temp_uploads/*/data.yml"):
+        for match in BASE_DIR.glob(pattern):
+            add(match.parent)
+    return sorted(found)
+
+
+def _labels_dir_for(image_dir: Path) -> Path:
+    """Map an image folder to its labels folder (train/images -> train/labels)."""
+    parts = list(image_dir.parts)
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i].lower() == "images":
+            parts[i] = "labels"
+            return Path(*parts)
+    return image_dir.parent / "labels"
+
+
+def _split_paths(base: Path, value) -> list[Path]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        out: list[Path] = []
+        for item in value:
+            out.extend(_split_paths(base, item))
+        return out
+    path = Path(str(value))
+    if not path.is_absolute():
+        path = base / path
+    return [path]
+
+
+def dataset_dirs(data_yaml: Path | None = None) -> dict:
+    """Resolve image/label folders for train/valid/test from a data.yaml."""
+    data_yaml = Path(data_yaml or ACTIVE_DATA_YAML)
+    splits = ("train", "valid", "test")
+    empty = {s: {"images": [], "labels": []} for s in splits}
+    try:
+        data = yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return empty
+
+    base = data.get("path")
+    if base:
+        base = Path(str(base))
+        if not base.is_absolute():
+            base = data_yaml.parent / base
+        if not base.exists():
+            base = data_yaml.parent
+    else:
+        base = data_yaml.parent
+
+    keys = {"train": ("train",), "valid": ("val", "valid"),
+            "test": ("test",)}
+    result = {s: {"images": [], "labels": []} for s in splits}
+    for split, yaml_keys in keys.items():
+        raw = None
+        for key in yaml_keys:
+            if key in data:
+                raw = data[key]
+                break
+        for image_dir in _split_paths(base, raw):
+            result[split]["images"].append(image_dir)
+            result[split]["labels"].append(_labels_dir_for(image_dir))
+    return result
+
+
+def set_active_dataset(value) -> Path:
+    global ACTIVE_DATA_YAML
+    ACTIVE_DATA_YAML = resolve_dataset_yaml(value)
+    return ACTIVE_DATA_YAML
 
 
 def img_data_uri(path) -> str:
@@ -190,8 +293,19 @@ def dataset_stats(force: bool = False):
     """Per-class counts, split counts, box sizes and area stats from the labels."""
     names = class_names()
     splits = ("train", "valid", "test")
-    label_dirs = [BASE_DIR / "dataset" / s / "labels" for s in splits]
-    key = tuple((str(d), d.stat().st_mtime) for d in label_dirs if d.exists())
+    dirs = dataset_dirs(ACTIVE_DATA_YAML)
+    try:
+        yaml_mtime = ACTIVE_DATA_YAML.stat().st_mtime
+    except OSError:
+        yaml_mtime = 0.0
+    key_parts = [str(ACTIVE_DATA_YAML), yaml_mtime]
+    for split in splits:
+        for folder in dirs[split]["labels"]:
+            try:
+                key_parts.append((str(folder), folder.stat().st_mtime))
+            except OSError:
+                key_parts.append((str(folder), 0.0))
+    key = tuple(key_parts)
     if not force and _DATASET["key"] == key and _DATASET["counts"]:
         return _DATASET
 
@@ -200,37 +314,81 @@ def dataset_stats(force: bool = False):
     size_counts = {n: {"small": 0, "medium": 0, "large": 0} for n in names}
     split_counts = {s: {n: 0 for n in names} for s in splits}
 
-    for split, label_dir in zip(splits, label_dirs):
-        for txt in label_dir.glob("*.txt"):
-            try:
-                lines = txt.read_text(encoding="utf-8", errors="ignore").splitlines()
-            except Exception:
+    for split in splits:
+        for label_dir in dirs[split]["labels"]:
+            if not label_dir.exists():
                 continue
-            for line in lines:
-                p = line.split()
-                if len(p) != 5:
-                    continue
+            for txt in label_dir.glob("*.txt"):
                 try:
-                    cid = int(float(p[0]))
-                    w, h = float(p[3]), float(p[4])
-                except ValueError:
+                    lines = txt.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except Exception:
                     continue
-                if 0 <= cid < len(names):
-                    name = names[cid]
-                    counts[name] += 1
-                    split_counts[split][name] += 1
-                    areas[name].append(w * h)
-                    bucket = "small" if w * h < 0.02 else ("medium" if w * h < 0.10 else "large")
-                    size_counts[name][bucket] += 1
+                for line in lines:
+                    p = line.split()
+                    if len(p) != 5:
+                        continue
+                    try:
+                        cid = int(float(p[0]))
+                        w, h = float(p[3]), float(p[4])
+                    except ValueError:
+                        continue
+                    if 0 <= cid < len(names):
+                        name = names[cid]
+                        counts[name] += 1
+                        split_counts[split][name] += 1
+                        areas[name].append(w * h)
+                        bucket = "small" if w * h < 0.02 else ("medium" if w * h < 0.10 else "large")
+                        size_counts[name][bucket] += 1
 
     image_counts = {}
     for split in splits:
-        folder = BASE_DIR / "dataset" / split / "images"
-        image_counts[split] = sum(1 for _ in folder.glob("*")) if folder.exists() else 0
+        total = 0
+        for folder in dirs[split]["images"]:
+            if folder.exists():
+                total += sum(1 for p in folder.iterdir() if p.is_file())
+        image_counts[split] = total
 
     _DATASET.update(key=key, counts=counts, areas=areas, names=names,
                     splits=split_counts, sizes=size_counts, images=image_counts)
     return _DATASET
+
+
+def dataset_balance_status(counts: dict[str, int]) -> dict:
+    """Return simple imbalance stats for a per-class instance-count dict."""
+    vals = [int(v) for v in counts.values()]
+    if not vals or sum(vals) == 0:
+        return {"balanced": False, "min": 0, "max": 0, "ratio": 0.0, "total": 0, "label": "no data"}
+    total = sum(vals)
+    mn, mx = min(vals), max(vals)
+    ratio = (mn / mx) if mx else 0.0
+    balanced = mn == mx
+    label = "BALANCED" if balanced else "IMBALANCED"
+    return {"balanced": balanced, "min": mn, "max": mx, "ratio": ratio, "total": total, "label": label}
+
+
+def dataset_info_html(ds: dict) -> str:
+    names = ds.get("names", [])
+    counts = ds.get("counts", {})
+    images = ds.get("images", {})
+    total_inst = sum(counts.values())
+    st = dataset_balance_status(counts)
+    color = "#1a7f37" if st["balanced"] else "#b54708"
+    badge = (
+        f"<span style='color:{color};font-weight:700;'>{st['label']}</span>"
+    )
+    ratio_txt = f"{st['ratio']:.2f}" if st["max"] else "-"
+    # per-class compact summary
+    per_class = ", ".join(f"{n}: {counts.get(n, 0)}" for n in names) if names else "-"
+    return (
+        f"<b>Source:</b> <code>{html.escape(str(ACTIVE_DATA_YAML.parent))}</code>"
+        f"<br><b>Images:</b> train {images.get('train', 0)} &nbsp;|&nbsp; "
+        f"valid {images.get('valid', 0)} &nbsp;|&nbsp; test {images.get('test', 0)} "
+        f"&nbsp;&nbsp; <b>Instances:</b> {total_inst} across {len(names)} classes"
+        f"<br><b>Status:</b> {badge}"
+        f" &nbsp;|&nbsp; <b>Min/Max:</b> {st['min']}/{st['max']}"
+        f" &nbsp;|&nbsp; <b>Balance ratio:</b> {ratio_txt} (1.00 = seimbang)"
+        f"<br><b>Per class:</b> {html.escape(per_class)}"
+    )
 
 
 # ============================================================
@@ -436,9 +594,10 @@ def train_worker(cfg: dict):
         log(f"Starting training: {cfg['model']} | {cfg['epochs']} epochs | "
             f"imgsz {cfg['imgsz']} | batch {cfg['batch']} | "
             f"cache {cfg['cache']} | amp {cfg['amp']}")
+        log(f"Dataset: {cfg['data_yaml']}")
 
         model.train(
-            data=str(DATA_YAML),
+            data=str(cfg["data_yaml"]),
             task="detect",
             epochs=cfg["epochs"],
             imgsz=cfg["imgsz"],
@@ -488,7 +647,8 @@ def train_worker(cfg: dict):
 # ============================================================
 # VALIDATION / TEST CALLBACKS
 # ============================================================
-def val_worker(run: str, split: str, imgsz: int, device: str):
+def val_worker(run: str, split: str, imgsz: int, device: str,
+               data_yaml: str | None = None):
     try:
         from ultralytics import YOLO
         weights = RUNS_DIR / run / "weights" / "best.pt"
@@ -498,10 +658,12 @@ def val_worker(run: str, split: str, imgsz: int, device: str):
             log(f"No weights found for run '{run}'. Train first.")
             return
 
+        data_path = Path(data_yaml) if data_yaml else ACTIVE_DATA_YAML
         log(f"Evaluating {weights.name} on split '{split}' ...")
+        log(f"Dataset: {data_path}")
         model = YOLO(str(weights))
         metrics = model.val(
-            data=str(DATA_YAML), split=split, imgsz=imgsz, device=device,
+            data=str(data_path), split=split, imgsz=imgsz, device=device,
             project=str(RUNS_DIR / run), name=f"eval-{split}", exist_ok=True,
             plots=True, verbose=False,
         )
@@ -906,6 +1068,22 @@ mosaic_sl    = Slider(title="Mosaic (prob.)", start=0, end=1, step=0.05, value=1
 mixup_sl     = Slider(title="MixUp (prob.)", start=0, end=1, step=0.05, value=0.0,
                       sizing_mode="stretch_width")
 
+dataset_input = AutocompleteInput(
+    title="Dataset folder (berisi data.yaml)",
+    value=str(DATA_YAML.parent),
+    completions=discover_datasets(),
+    restrict=False,
+    min_characters=0,
+    placeholder="pilih folder atau ketik path, mis. dataset_balanced",
+    sizing_mode="stretch_width")
+dataset_scan_btn = Button(label="Scan & cek dataset", button_type="default",
+                          sizing_mode="stretch_width")
+dataset_note = Div(text="", sizing_mode="stretch_width")
+try:
+    dataset_note.text = dataset_info_html(dataset_stats())
+except Exception:
+    dataset_note.text = ""
+
 start_btn    = Button(label="Start training", button_type="danger",
                       sizing_mode="stretch_width")
 gpu_preset   = Button(label="Apply GPU-bound preset", button_type="default",
@@ -919,7 +1097,8 @@ log_div      = Div(text=render_log(), height=430, sizing_mode="stretch_width",
 TRAIN_CONTROLS = [model_select, auto_name, run_name, device_sel, workers_sp,
                   seed_sp, cache_sel, amp_cb, epochs_sl, imgsz_sl, batch_sl,
                   patience_sl, optimizer_sel, lr0_sp, degrees_sl, scale_sl,
-                  fliplr_sl, mosaic_sl, mixup_sl, start_btn, gpu_preset]
+                  fliplr_sl, mosaic_sl, mixup_sl, dataset_input, dataset_scan_btn,
+                  start_btn, gpu_preset]
 
 
 # ============================================================
@@ -1079,10 +1258,13 @@ def _ds_columns():
 
 ds_info = Div(text="<i>No dataset labels found.</i>", sizing_mode="stretch_width")
 ds_info_mt = Div(text="<i>No dataset labels found.</i>", sizing_mode="stretch_width")
+ds_info_results = Div(text="<i>No dataset labels found.</i>", sizing_mode="stretch_width")
 ds_table = DataTable(source=ds_src, height=260, sizing_mode="stretch_width",
                      reorderable=False, index_position=None, columns=_ds_columns())
 ds_table_mt = DataTable(source=ds_src, height=260, sizing_mode="stretch_width",
                         reorderable=False, index_position=None, columns=_ds_columns())
+ds_table_results = DataTable(source=ds_src, height=260, sizing_mode="stretch_width",
+                             reorderable=False, index_position=None, columns=_ds_columns())
 
 
 # ============================================================
@@ -1459,18 +1641,47 @@ def collect_config() -> dict:
         "mosaic": float(mosaic_sl.value), "mixup": float(mixup_sl.value),
         "cache": cache_sel.value if cache_sel.value != "none" else False,
         "amp": bool(amp_cb.active),
+        "dataset": dataset_input.value,
     }
+
+
+def scan_datasets(event):
+    """Refresh dataset choices and inspect the selected folder."""
+    dataset_input.completions = discover_datasets()
+    data_yaml = resolve_dataset_yaml(dataset_input.value)
+    if not data_yaml.exists():
+        dataset_note.text = (
+            f"<div style='color:#b91c1c;'><b>data.yaml tidak ditemukan.</b> "
+            f"Cari di: <code>{html.escape(str(data_yaml))}</code></div>")
+        log(f"ERROR: dataset config not found: {data_yaml}")
+        return
+    set_active_dataset(data_yaml)
+    ds = dataset_stats(force=True)
+    dataset_note.text = dataset_info_html(ds)
+    refresh_history()
+    refresh_overview()
+    log(f"Dataset aktif: {data_yaml}")
 
 
 def start_training(event):
     if STATE["running"] or STATE["inferring"]:
         log("A job is already running. Wait for it to finish.")
         return
-    if not DATA_YAML.exists():
-        log(f"ERROR: dataset config not found: {DATA_YAML}")
+    data_yaml = resolve_dataset_yaml(dataset_input.value)
+    if not data_yaml.exists():
+        dataset_note.text = (
+            f"<div style='color:#b91c1c;'><b>data.yaml tidak ditemukan.</b> "
+            f"Cari di: <code>{html.escape(str(data_yaml))}</code></div>")
+        log(f"ERROR: dataset config not found: {data_yaml}")
         return
 
+    set_active_dataset(data_yaml)
     cfg = collect_config()
+    cfg["data_yaml"] = str(data_yaml)
+    dataset_note.text = dataset_info_html(dataset_stats(force=True))
+    refresh_history()
+    refresh_overview()
+
     for key in ("epochs", "box", "cls", "l1", "map50", "map5095", "precision", "recall"):
         LIVE[key] = []
     LIVE["best_map50"] = 0.0
@@ -1506,12 +1717,18 @@ def start_validation(event):
     if STATE["running"] or STATE["inferring"]:
         log("A job is already running. Wait for it to finish.")
         return
+    data_yaml = resolve_dataset_yaml(dataset_input.value)
+    if not data_yaml.exists():
+        log(f"ERROR: dataset config not found: {data_yaml}")
+        return
+    set_active_dataset(data_yaml)
     STATE["job"] = "validation"
     STATE["running"] = True
     eval_btn.disabled = True
     threading.Thread(target=val_worker,
                      args=(run_select.value, split_sel.value,
-                           int(imgsz_sl.value), device_sel.value),
+                           int(imgsz_sl.value), device_sel.value,
+                           str(data_yaml)),
                      daemon=True).start()
 
 
@@ -1706,14 +1923,10 @@ def refresh_history():
         small_pct=small_pct,
         avg_area=avg_area,
     )
-    images = ds.get("images", {})
-    info_html = (
-        f"<b>Images:</b> train {images.get('train', 0)} &nbsp;|&nbsp; "
-        f"valid {images.get('valid', 0)} &nbsp;|&nbsp; test {images.get('test', 0)} "
-        f"&nbsp;&nbsp; <b>Instances:</b> {sum(counts.values())} across "
-        f"{len(names)} classes")
+    info_html = dataset_info_html(ds)
     ds_info.text = info_html
     ds_info_mt.text = info_html
+    ds_info_results.text = info_html
 
 
 def refresh_clicked(event):
@@ -1760,6 +1973,8 @@ def run_selection_changed(attr, old, new):
 # Wire events
 start_btn.on_click(start_training)
 gpu_preset.on_click(apply_gpu_preset)
+dataset_scan_btn.on_click(scan_datasets)
+dataset_input.on_change("value", lambda attr, old, new: scan_datasets(None))
 eval_btn.on_click(start_validation)
 load_btn.on_click(load_results_clicked)
 run_select.on_change("value", run_selection_changed)
@@ -2202,10 +2417,21 @@ def refresh_overview():
         share=[pct(counts.get(n, 0) / total_inst) for n in names],
         small_pct=small_pct,
         avg_area=avg_area)
+    st = dataset_balance_status(counts)
+    color = "#1a7f37" if st["balanced"] else "#b54708"
+    per_class = ", ".join(f"{n}: {counts.get(n, 0)}" for n in names) if names else "-"
     ov_ds_info.text = (
         f"<b>Dataset:</b> {total_img} images, {sum(counts.values())} instances. "
-        f"Valid: {images.get('valid', 0)} images &middot; test: "
-        f"{images.get('test', 0)} images.")
+        f"Valid: {images.get('valid', 0)} images &middot; test: {images.get('test', 0)} images."
+        f"<br><b>Status:</b> <span style='color:{color};font-weight:700;'>{st['label']}</span>"
+        f" &nbsp;|&nbsp; <b>Min/Max:</b> {st['min']}/{st['max']}"
+        f" &nbsp;|&nbsp; <b>Balance ratio:</b> {(f'{st['ratio']:.2f}' if st['max'] else '-')}"
+        f"<br><b>Per class:</b> {html.escape(per_class)}"
+    )
+    info_html = dataset_info_html(ds)
+    ds_info.text = info_html
+    ds_info_mt.text = info_html
+    ds_info_results.text = info_html
 
 
 def overview_key():
@@ -2223,8 +2449,10 @@ def overview_key():
 def config_rows():
     cfg = collect_config()
     device = "GPU 0" if cfg["device"] == "0" else "CPU"
+    dataset_name = Path(cfg.get("dataset", "")).name or str(cfg.get("dataset", "-"))
     return [
         ("Model", cfg["model"]), ("Run name", cfg["name"]), ("Device", device),
+        ("Dataset", dataset_name),
         ("Epochs", cfg["epochs"]), ("Image size", cfg["imgsz"]),
         ("Batch size", cfg["batch"]), ("Early stopping", cfg["patience"] or "off"),
         ("Optimizer", cfg["optimizer"]), ("Learning rate (lr0)", cfg["lr0"]),
@@ -2370,6 +2598,10 @@ training_page = column(
     page_header("Training",
                 "Konfigurasi training dan hasilnya. Fitur lain dikunci otomatis "
                 "selama training berjalan."),
+    card("Dataset", dataset_input, dataset_scan_btn, dataset_note,
+         note="Pilih folder yang berisi data.yaml (bisa dari daftar atau ketik "
+              "path custom, mis. dataset_balanced). Tombol scan memuat ulang "
+              "daftar folder dan menampilkan status balance dataset."),
     card_row(card("Model", model_select, auto_name, run_name, device_sel,
                   row(workers_sp, seed_sp)),
              card("Schedule", epochs_sl, imgsz_sl, batch_sl, patience_sl)),
@@ -2388,6 +2620,7 @@ results_page = column(
     page_header("Results", "Kurva training, metrik evaluasi, dan confusion matrix."),
     card("Model & evaluation",
          card_row(run_select, split_sel, eval_btn, load_btn)),
+    card("Dataset used (cek balance)", ds_info_results, ds_table_results),
     card("Run metrics", kpi_table, val_summary),
     card_row(card("Training losses", loss_fig),
              card("Detection metrics", metrics_fig)),
